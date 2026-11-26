@@ -57,13 +57,23 @@ services:
       - /bin/sh
       - -c
       - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-primary --partitions 1 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-candidate --partitions 1 --replication-factor 1
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-write-requests --partitions 1 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-write-primary --partitions 1 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-write-candidate --partitions 1 --replication-factor 1
     networks:
       - poc-net
 
   mock-legacy-jsp:
     build: ./mock-legacy-jsp
     container_name: poc-legacy-jsp
+    ports:
+      - "18081:8080"
+    environment:
+      PRIMARY_DB_PATH: "/data/primary/orders.db"
+    volumes:
+      - primary_db_data:/data/primary
     networks:
       - poc-net
 
@@ -72,6 +82,36 @@ services:
     container_name: poc-springboot
     ports:
       - "18082:8080"
+    environment:
+      SHADOW_DB_PATH: "/data/shadow/orders.db"
+    volumes:
+      - shadow_db_data:/data/shadow
+    networks:
+      - poc-net
+
+  write-replay-worker:
+    build: ./write-replay-worker
+    container_name: poc-write-replay-worker
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      WRITE_REQUESTS_TOPIC: "shadow-diff-write-requests"
+      WRITE_PRIMARY_TOPIC: "shadow-diff-write-primary"
+      WRITE_CANDIDATE_TOPIC: "shadow-diff-write-candidate"
+      CANDIDATE_BASE_URL: "http://mock-springboot:8080"
+      PRIMARY_DB_PATH: "/data/primary/orders.db"
+      SHADOW_DB_PATH: "/data/shadow/orders.db"
+    volumes:
+      - primary_db_data:/data/primary:ro
+      - shadow_db_data:/data/shadow:ro
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      mock-legacy-jsp:
+        condition: service_started
+      mock-springboot:
+        condition: service_started
     networks:
       - poc-net
 
@@ -84,6 +124,8 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
       PRIMARY_TOPIC: "shadow-diff-primary"
       CANDIDATE_TOPIC: "shadow-diff-candidate"
+      WRITE_PRIMARY_TOPIC: "shadow-diff-write-primary"
+      WRITE_CANDIDATE_TOPIC: "shadow-diff-write-candidate"
       JOIN_TTL_SECONDS: "15"
       REPORT_PATH: "/app/reports/diff-results.jsonl"
     volumes:
@@ -91,8 +133,14 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     networks:
       - poc-net
+
+volumes:
+  primary_db_data:
+  shadow_db_data:
 
 networks:
   poc-net:
