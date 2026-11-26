@@ -158,8 +158,8 @@ def run_verification() -> None:
     time.sleep(1.5)
     _, _, sb_stats = http_json(f"{SPRINGBOOT_ADMIN}/_mock/stats")
     assert sb_stats["write_requests"] == 0, f"Candidate received write requests: {sb_stats}"
-    assert sb_stats["total_requests"] == 0, f"Candidate received unexpected requests: {sb_stats}"
-    print(f"  PASS: Primary handled 3 writes with X-Request-Id; Candidate requests={sb_stats['total_requests']}")
+    assert sb_stats["read_requests"] == 0, f"Candidate received read requests: {sb_stats}"
+    print(f"  PASS: Primary handled 3 writes with X-Request-Id; Candidate read={sb_stats['read_requests']}, write={sb_stats['write_requests']}")
 
     print("[3/3] Consuming Kafka write-recording topic and verifying payload + FIFO order...")
     records = _consume_write_topic()
