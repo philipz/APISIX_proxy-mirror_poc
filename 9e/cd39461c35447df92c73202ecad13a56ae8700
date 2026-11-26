@@ -1,0 +1,16 @@
+arch.md
+  h_1b119f25eaf333 1-111
+to-do.md
+  h_1b119f25eaf333 1-85
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9ecd39461c35447df92c73202ecad13a56ae8700",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
