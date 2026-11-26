@@ -1,0 +1,22 @@
+diff-engine/app.py
+  h_1b119f25eaf333 117-118,124,127-134,148,178,218-224,229
+scripts/init_shadow_db.py
+  h_1b119f25eaf333 106-107
+scripts/verify_write_replay.py
+  h_1b119f25eaf333 109-121,124
+tests/test_ticket_02_write_replay.py
+  h_1b119f25eaf333 276-387
+write-replay-worker/worker.py
+  h_1b119f25eaf333 136-142
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "891a1d68e6789f14999931cc62fd7a9035627f46",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
