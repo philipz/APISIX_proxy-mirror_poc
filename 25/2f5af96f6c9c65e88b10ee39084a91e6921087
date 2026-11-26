@@ -1,0 +1,52 @@
+.gitignore
+  h_1b119f25eaf333 1-4
+GLOSSARY.md
+  h_1b119f25eaf333 1-21
+README.md
+  h_1b119f25eaf333 1-21
+conf/apisix.yaml
+  h_1b119f25eaf333 1-148
+conf/config.yaml
+  h_1b119f25eaf333 1-11
+diff-engine/Dockerfile
+  h_1b119f25eaf333 1-10
+diff-engine/app.py
+  h_1b119f25eaf333 1-315
+diff-engine/requirements.txt
+  h_1b119f25eaf333 1-5
+docker-compose.yml
+  h_1b119f25eaf333 1-83
+docs/Apache_APISIX_PoC.md
+  h_1b119f25eaf333 1-284
+docs/adr/0001-pin-kafka-3-9-for-lua-resty-kafka.md
+  h_1b119f25eaf333 1-3
+docs/adr/0002-loopback-shadow-route-for-zero-intrusion.md
+  h_1b119f25eaf333 1-3
+mock-legacy-jsp/Dockerfile
+  h_1b119f25eaf333 1-10
+mock-legacy-jsp/app.py
+  h_1b119f25eaf333 1-67
+mock-legacy-jsp/requirements.txt
+  h_1b119f25eaf333 1-2
+mock-springboot/Dockerfile
+  h_1b119f25eaf333 1-10
+mock-springboot/app.py
+  h_1b119f25eaf333 1-117
+mock-springboot/requirements.txt
+  h_1b119f25eaf333 1-3
+scripts/k6_load_test.js
+  h_1b119f25eaf333 1-20
+scripts/verify_scenarios.py
+  h_1b119f25eaf333 1-165
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "252f5af96f6c9c65e88b10ee39084a91e6921087",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
