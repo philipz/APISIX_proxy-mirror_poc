@@ -1,0 +1,32 @@
+diff-engine/app.py
+  h_1b119f25eaf333 25-26,30,39-40,145-153,157,167,233,236,240-244,246-249,269,272-274,312-313,335-336
+docker-compose.yml
+  h_1b119f25eaf333 60-61,63-64,71-76,85-114,127-128,136-137,141-144
+mock-legacy-jsp/app.py
+  h_1b119f25eaf333 4-7,14-84,101-140,151,153-176,180
+mock-springboot/app.py
+  h_1b119f25eaf333 5-8,17-29,35,39-102,129,133-172,236-271,273-279
+scripts/init_shadow_db.py
+  h_1b119f25eaf333 1-137
+scripts/verify_write_replay.py
+  h_1b119f25eaf333 1-122
+tests/test_ticket_02_write_replay.py
+  h_1b119f25eaf333 1-276
+write-replay-worker/Dockerfile
+  h_1b119f25eaf333 1-9
+write-replay-worker/requirements.txt
+  h_1b119f25eaf333 1-2
+write-replay-worker/worker.py
+  h_1b119f25eaf333 1-222
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "dbdeb95708df92bc60b372bb19a18b9c7ef3cdad",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
