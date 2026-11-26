@@ -1,0 +1,20 @@
+conf/apisix.yaml
+  h_1b119f25eaf333 47,57-73
+docker-compose.yml
+  h_1b119f25eaf333 15-16,50-63
+scripts/verify_write_recording.py
+  h_1b119f25eaf333 1-181
+tests/test_ticket_01_write_recording.py
+  h_1b119f25eaf333 1-132
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e8beaec6962e93b1af38866800ce6839529d225a",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
