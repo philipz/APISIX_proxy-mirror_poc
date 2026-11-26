@@ -1,0 +1,14 @@
+scripts/verify_write_recording.py
+  h_1b119f25eaf333 161-162
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d246311c5f750d532ec5aae7d14d95afb01a3984",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
