@@ -114,13 +114,24 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
     c_status = c_resp.get("status")
     p_latency = primary_msg.get("latency", 0)
     c_latency = candidate_msg.get("latency", 0)
+    is_write = primary_msg.get("event_type") == "write_replay" or candidate_msg.get("event_type") == "write_replay"
+    traffic_type = "write" if is_write else "read"
 
     if p_status != c_status:
         return {
             "request_id": req_id,
             "uri": uri,
+            "traffic_type": traffic_type,
             "verdict": "BUSINESS_MISMATCH",
             "reason": f"status_mismatch: primary={p_status}, candidate={c_status}",
+            "diff": {
+                "values_changed": {
+                    "root['http_status']": {
+                        "old_value": p_status,
+                        "new_value": c_status,
+                    }
+                }
+            },
             "primary_status": p_status,
             "candidate_status": c_status,
             "latency_diff_ms": round(float(c_latency) - float(p_latency), 3),
@@ -134,6 +145,7 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
         return {
             "request_id": req_id,
             "uri": uri,
+            "traffic_type": traffic_type,
             "verdict": "BUSINESS_MISMATCH",
             "reason": f"parse_error: primary={p_err}, candidate={c_err}",
             "primary_status": p_status,
@@ -142,7 +154,6 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
             "timestamp": time.time(),
         }
 
-    is_write = primary_msg.get("event_type") == "write_replay" or candidate_msg.get("event_type") == "write_replay"
     if is_write:
         p_compare: Any = {"http": p_norm, "db": _strip_noise(primary_msg.get("db_row"))}
         c_compare: Any = {"http": c_norm, "db": _strip_noise(candidate_msg.get("db_row"))}
@@ -164,7 +175,7 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
     return {
         "request_id": req_id,
         "uri": uri,
-        "traffic_type": "write" if is_write else "read",
+        "traffic_type": traffic_type,
         "verdict": verdict,
         "diff": diff_detail,
         "primary_status": p_status,
@@ -204,11 +215,18 @@ def _flush_expired_pending() -> None:
 
     for req_id, entry in expired:
         primary_msg = entry.get("primary") or {}
-        uri = primary_msg.get("request", {}).get("uri", "")
+        candidate_msg = entry.get("candidate") or {}
+        msg_for_meta = primary_msg if primary_msg else candidate_msg
+        uri = msg_for_meta.get("request", {}).get("uri", "")
+        is_write = (
+            primary_msg.get("event_type") == "write_replay"
+            or candidate_msg.get("event_type") == "write_replay"
+        )
         _record_result(
             {
                 "request_id": req_id,
                 "uri": uri,
+                "traffic_type": "write" if is_write else "read",
                 "verdict": "SHADOW_MISSING_OR_TIMEOUT",
                 "reason": "candidate_missing_within_ttl" if "primary" in entry else "primary_missing_within_ttl",
                 "timestamp": now,

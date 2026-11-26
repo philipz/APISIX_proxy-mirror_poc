@@ -133,8 +133,13 @@ class WriteReplayWorker:
             return False
 
         candidate_url = f"{self.candidate_base_url}/api/v1/orders/{order_id}"
-        raw_body = req.get("body", "")
-        body_bytes = raw_body.encode("utf-8") if isinstance(raw_body, str) else json.dumps(raw_body).encode("utf-8")
+        raw_body = req.get("body")
+        if raw_body is None:
+            body_bytes = b""
+        elif isinstance(raw_body, str):
+            body_bytes = raw_body.encode("utf-8")
+        else:
+            body_bytes = json.dumps(raw_body).encode("utf-8")
         replay_headers = {
             "X-Request-Id": req_id,
             "X-Replay-Worker": "true",

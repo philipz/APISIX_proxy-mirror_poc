@@ -106,9 +106,22 @@ def run_verification() -> None:
     assert mismatch_verdict.get("diff") and "values_changed" in mismatch_verdict["diff"], mismatch_verdict
     print(f"  PASS: Mismatch req_id={mismatch_req_id}, diff={mismatch_verdict['diff']}")
 
+    print(f"\n[5] Injecting Candidate error mode and sending PUT /legacy/api/orders/{order_id} (expect HTTP status BUSINESS_MISMATCH)...")
+    http_json(f"{SPRINGBOOT_ADMIN}/_mock/behavior", method="POST", body={"mode": "error"})
+    status, headers, _ = http_json(f"{APISIX_BASE}/legacy/api/orders/{order_id}", method="PUT", body=put_payload)
+    assert status == 200
+    err_req_id = headers["x-request-id"]
+    err_verdict = wait_for_verdict(err_req_id)
+    assert err_verdict["verdict"] == "BUSINESS_MISMATCH", f"Expected BUSINESS_MISMATCH, got {err_verdict}"
+    assert err_verdict.get("traffic_type") == "write", err_verdict
+    assert "root['http_status']" in err_verdict.get("diff", {}).get("values_changed", {}), err_verdict
+    print(f"  PASS: Status mismatch req_id={err_req_id}, diff={err_verdict['diff']}")
+
+    http_json(f"{SPRINGBOOT_ADMIN}/_mock/behavior", method="POST", body={"mode": "match"})
+
     _, _, sb_stats = http_json(f"{SPRINGBOOT_ADMIN}/_mock/stats")
     assert sb_stats["write_requests"] == 0, f"Unexpected direct shadow writes: {sb_stats}"
-    assert sb_stats["replayed_write_requests"] >= 3, f"Expected >= 3 replayed writes: {sb_stats}"
+    assert sb_stats["replayed_write_requests"] >= 4, f"Expected >= 4 replayed writes: {sb_stats}"
     print(f"  PASS: write_requests={sb_stats['write_requests']}, replayed_write_requests={sb_stats['replayed_write_requests']}")
 
     print("\nALL WRITE REPLAY E2E CHECKS PASSED!")

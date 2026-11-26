@@ -273,4 +273,116 @@ def test_docker_compose_defines_write_replay_worker_db_volumes_and_topics() -> N
     assert diff_env["WRITE_CANDIDATE_TOPIC"] == "shadow-diff-write-candidate"
 
 
+def test_diff_engine_http_status_mismatch_includes_diff_and_traffic_type(tmp_path: Path, monkeypatch) -> None:
+    import json
+
+    report_path = tmp_path / "diff-results.jsonl"
+    monkeypatch.setenv("REPORT_PATH", str(report_path))
+    diff_mod = _load_module("diff_engine_app_status", "diff-engine/app.py")
+    client = TestClient(diff_mod.app)
+    client.post("/reset")
+
+    p_msg = {
+        "role": "primary",
+        "event_type": "write_replay",
+        "request": {"method": "POST", "uri": "/legacy/api/orders/8001", "headers": {"x-request-id": "req-w-status"}},
+        "response": {"status": 200, "body": json.dumps({"ok": True})},
+    }
+    c_msg = {
+        "role": "candidate",
+        "event_type": "write_replay",
+        "request": {"method": "POST", "uri": "/legacy/api/orders/8001", "headers": {"x-request-id": "req-w-status"}},
+        "response": {"status": 500, "body": json.dumps({"error": "Simulated Spring Boot 500"})},
+    }
+    diff_mod._handle_kafka_message("shadow-diff-write-primary", json.dumps(p_msg).encode("utf-8"))
+    diff_mod._handle_kafka_message("shadow-diff-write-candidate", json.dumps(c_msg).encode("utf-8"))
+
+    results = client.get("/results?limit=10").json()["results"]
+    assert len(results) == 1
+    res = results[0]
+    assert res["request_id"] == "req-w-status"
+    assert res["traffic_type"] == "write"
+    assert res["verdict"] == "BUSINESS_MISMATCH"
+    assert res["diff"] == {
+        "values_changed": {
+            "root['http_status']": {
+                "old_value": 200,
+                "new_value": 500,
+            }
+        }
+    }
+
+
+def test_reset_via_http_with_empty_baseline_orders(monkeypatch) -> None:
+    import json
+
+    init_mod = _load_module("init_shadow_db_http", "scripts/init_shadow_db.py")
+    sent_payloads: list[tuple[str, dict]] = []
+
+    class _FakeResponse:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    def fake_urlopen(req, timeout=10):
+        sent_payloads.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+        return _FakeResponse(json.dumps({"status": "reset", "count": 0}).encode("utf-8"))
+
+    monkeypatch.setattr(init_mod.urllib.request, "urlopen", fake_urlopen)
+    res = init_mod.reset_via_http("http://primary:8080", "http://candidate:8080", baseline_orders=[])
+
+    assert res["primary"]["count"] == 0
+    assert res["candidate"]["count"] == 0
+    assert sent_payloads == [
+        ("http://primary:8080/_admin/db/reset", {"orders": []}),
+        ("http://candidate:8080/_admin/db/reset", {"orders": []}),
+    ]
+
+
+def test_write_replay_worker_handles_body_none(tmp_path: Path) -> None:
+    import json
+
+    worker_mod = _load_module("write_replay_worker_none", "write-replay-worker/worker.py")
+    captured_bodies: list[bytes] = []
+    published: list[tuple[str, dict]] = []
+
+    def fake_http_replay(_method: str, _url: str, _headers: dict, body: bytes) -> tuple[int, str]:
+        captured_bodies.append(body)
+        return 200, json.dumps({"ok": True})
+
+    worker = worker_mod.WriteReplayWorker(
+        primary_db_path=str(tmp_path / "primary.db"),
+        shadow_db_path=str(tmp_path / "shadow.db"),
+        candidate_base_url="http://mock-springboot:8080",
+        publish_fn=lambda topic, msg: published.append((topic, msg)),
+        http_replay_fn=fake_http_replay,
+    )
+
+    recorded_event = json.dumps(
+        {
+            "role": "primary",
+            "request": {
+                "method": "DELETE",
+                "uri": "/legacy/api/orders/9001",
+                "headers": {"x-request-id": "req-delete-none"},
+                "body": None,
+            },
+            "response": {"status": 200, "body": json.dumps({"ok": True})},
+        }
+    ).encode("utf-8")
+
+    assert worker.process_record(recorded_event) is True
+    assert captured_bodies == [b""]
+    assert len(published) == 2
+
+
+
 

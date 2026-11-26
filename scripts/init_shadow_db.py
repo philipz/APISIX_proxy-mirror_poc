@@ -103,7 +103,8 @@ def reset_via_http(
     baseline_orders: list[dict] | None = None,
 ) -> dict:
     """Reset both Primary and Candidate Shadow DBs via their HTTP admin reset endpoints."""
-    payload = json.dumps({"orders": baseline_orders or DEFAULT_BASELINE_ORDERS}).encode("utf-8")
+    orders = DEFAULT_BASELINE_ORDERS if baseline_orders is None else baseline_orders
+    payload = json.dumps({"orders": orders}).encode("utf-8")
     results = {}
     for role, base_url in (("primary", primary_url), ("candidate", candidate_url)):
         req = urllib.request.Request(
