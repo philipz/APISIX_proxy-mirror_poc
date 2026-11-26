@@ -1,0 +1,5 @@
+confluent-kafka==2.6.1
+deepdiff==8.1.1
+beautifulsoup4==4.12.3
+fastapi==0.115.6
+uvicorn==0.34.0

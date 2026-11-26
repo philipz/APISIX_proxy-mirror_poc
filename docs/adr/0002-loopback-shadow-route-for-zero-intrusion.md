@@ -1,0 +1,3 @@
+# Use Loopback Shadow Route for Zero-Intrusion Candidate Capture
+
+Because APISIX `proxy-mirror` discards the mirrored upstream response by default, we route mirrored traffic back into APISIX's own `/_shadow/*` loopback route (protected by `ip-restriction` for `127.0.0.1` only) so `kafka-logger` can capture **Candidate** responses without modifying **Candidate** application code. This trades an extra internal HTTP hop in the PoC for zero code intrusion; in high-concurrency production, this can be replaced by an async HTTP filter in the **Candidate** service or a dedicated secondary APISIX tier.

@@ -1,0 +1,83 @@
+services:
+  apisix:
+    image: apache/apisix:3.21.0-ubuntu
+    container_name: poc-apisix
+    environment:
+      APISIX_STAND_ALONE: "true"
+    ports:
+      - "9080:9080"
+    volumes:
+      - ./conf/config.yaml:/usr/local/apisix/conf/config.yaml:ro
+      - ./conf/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro
+    depends_on:
+      kafka:
+        condition: service_healthy
+      mock-legacy-jsp:
+        condition: service_started
+      mock-springboot:
+        condition: service_started
+    networks:
+      - poc-net
+
+  kafka:
+    image: apache/kafka:3.9.2
+    container_name: poc-kafka
+    ports:
+      - "19092:19092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"
+      KAFKA_LISTENERS: "CONTROLLER://:29093,PLAINTEXT://:9092,PLAINTEXT_HOST://:19092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:19092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:29093"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - poc-net
+
+  mock-legacy-jsp:
+    build: ./mock-legacy-jsp
+    container_name: poc-legacy-jsp
+    networks:
+      - poc-net
+
+  mock-springboot:
+    build: ./mock-springboot
+    container_name: poc-springboot
+    ports:
+      - "18082:8080"
+    networks:
+      - poc-net
+
+  diff-engine:
+    build: ./diff-engine
+    container_name: poc-diff-engine
+    ports:
+      - "18083:8080"
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      PRIMARY_TOPIC: "shadow-diff-primary"
+      CANDIDATE_TOPIC: "shadow-diff-candidate"
+      JOIN_TTL_SECONDS: "15"
+      REPORT_PATH: "/app/reports/diff-results.jsonl"
+    volumes:
+      - ./reports:/app/reports
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - poc-net
+
+networks:
+  poc-net:
+    driver: bridge

@@ -1,0 +1,148 @@
+upstreams:
+  - id: legacy-jsp-upstream
+    type: roundrobin
+    nodes:
+      "mock-legacy-jsp:8080": 1
+  - id: springboot-upstream
+    type: roundrobin
+    nodes:
+      "mock-springboot:8080": 1
+
+routes:
+  # 路由 1：唯讀查詢路由（JSON vs JSON，開啟 request-id + proxy-mirror + kafka-logger）
+  - id: order-query-primary
+    uri: /legacy/api/orders/*
+    methods: ["GET"]
+    upstream_id: legacy-jsp-upstream
+    plugins:
+      request-id:
+        header_name: "X-Request-Id"
+        include_in_response: true
+        algorithm: "uuid"
+      proxy-rewrite:
+        headers:
+          set:
+            Accept-Encoding: "identity"
+      proxy-mirror:
+        host: "http://127.0.0.1:9080"
+        path: "/_shadow"
+        path_concat_mode: "prefix"
+        sample_ratio: 1
+        _meta:
+          priority: 1000
+      kafka-logger:
+        brokers:
+          - host: "kafka"
+            port: 9092
+        kafka_topic: "shadow-diff-primary"
+        api_version: 2
+        batch_max_size: 1
+        include_req_body: true
+        include_resp_body: true
+        max_req_body_bytes: 524288
+        max_resp_body_bytes: 524288
+        log_format_extra:
+          role: "primary"
+
+  # 路由 2：寫入異動路由（明確排除 proxy-mirror，防範重複寫入）
+  - id: order-write-primary-only
+    uri: /legacy/api/orders/*
+    methods: ["POST", "PUT", "DELETE"]
+    upstream_id: legacy-jsp-upstream
+    plugins:
+      request-id:
+        header_name: "X-Request-Id"
+        include_in_response: true
+        algorithm: "uuid"
+
+  # 路由 3：內部影子採集路由（JSON 端點，僅允許本機鏡像子請求）
+  - id: order-query-shadow-collector
+    uri: /_shadow/legacy/api/orders/*
+    methods: ["GET"]
+    upstream_id: springboot-upstream
+    plugins:
+      ip-restriction:
+        whitelist:
+          - "127.0.0.1"
+      proxy-rewrite:
+        regex_uri: ["^/_shadow/legacy/api/(.*)", "/api/v1/$1"]
+        headers:
+          set:
+            Accept-Encoding: "identity"
+      kafka-logger:
+        brokers:
+          - host: "kafka"
+            port: 9092
+        kafka_topic: "shadow-diff-candidate"
+        api_version: 2
+        batch_max_size: 1
+        include_req_body: true
+        include_resp_body: true
+        max_req_body_bytes: 524288
+        max_resp_body_bytes: 524288
+        log_format_extra:
+          role: "candidate"
+
+  # 路由 4：JSP HTML 主查詢路由（劇本 3：HTML vs JSON 語意比對）
+  - id: order-detail-jsp-primary
+    uri: /legacy/order/detail.jsp
+    methods: ["GET"]
+    upstream_id: legacy-jsp-upstream
+    plugins:
+      request-id:
+        header_name: "X-Request-Id"
+        include_in_response: true
+        algorithm: "uuid"
+      proxy-rewrite:
+        headers:
+          set:
+            Accept-Encoding: "identity"
+      proxy-mirror:
+        host: "http://127.0.0.1:9080"
+        path: "/_shadow"
+        path_concat_mode: "prefix"
+        sample_ratio: 1
+        _meta:
+          priority: 1000
+      kafka-logger:
+        brokers:
+          - host: "kafka"
+            port: 9092
+        kafka_topic: "shadow-diff-primary"
+        api_version: 2
+        batch_max_size: 1
+        include_req_body: true
+        include_resp_body: true
+        max_req_body_bytes: 524288
+        max_resp_body_bytes: 524288
+        log_format_extra:
+          role: "primary"
+
+  # 路由 5：JSP HTML 內部影子採集路由（改寫為 Spring Boot /api/v1/order/detail）
+  - id: order-detail-jsp-shadow-collector
+    uri: /_shadow/legacy/order/detail.jsp
+    methods: ["GET"]
+    upstream_id: springboot-upstream
+    plugins:
+      ip-restriction:
+        whitelist:
+          - "127.0.0.1"
+      proxy-rewrite:
+        regex_uri: ["^/_shadow/legacy/order/detail\\.jsp", "/api/v1/order/detail"]
+        headers:
+          set:
+            Accept-Encoding: "identity"
+      kafka-logger:
+        brokers:
+          - host: "kafka"
+            port: 9092
+        kafka_topic: "shadow-diff-candidate"
+        api_version: 2
+        batch_max_size: 1
+        include_req_body: true
+        include_resp_body: true
+        max_req_body_bytes: 524288
+        max_resp_body_bytes: 524288
+        log_format_extra:
+          role: "candidate"
+#END
