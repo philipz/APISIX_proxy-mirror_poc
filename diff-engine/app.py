@@ -22,10 +22,12 @@ logger = logging.getLogger("diff-engine")
 BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
 PRIMARY_TOPIC = os.getenv("PRIMARY_TOPIC", "shadow-diff-primary")
 CANDIDATE_TOPIC = os.getenv("CANDIDATE_TOPIC", "shadow-diff-candidate")
+WRITE_PRIMARY_TOPIC = os.getenv("WRITE_PRIMARY_TOPIC", "shadow-diff-write-primary")
+WRITE_CANDIDATE_TOPIC = os.getenv("WRITE_CANDIDATE_TOPIC", "shadow-diff-write-candidate")
 JOIN_TTL_SECONDS = float(os.getenv("JOIN_TTL_SECONDS", "15"))
 REPORT_PATH = os.getenv("REPORT_PATH", "/app/reports/diff-results.jsonl")
 
-NOISE_FIELDS = {"serverTime", "traceId", "generatedAt"}
+NOISE_FIELDS = {"serverTime", "traceId", "generatedAt", "updated_at"}
 
 _lock = threading.Lock()
 _stop_event = threading.Event()
@@ -34,6 +36,8 @@ _results: list[dict[str, Any]] = []
 _stats: dict[str, Any] = {
     "total_primary": 0,
     "total_candidate": 0,
+    "total_write_primary": 0,
+    "total_write_candidate": 0,
     "verdicts": {
         "EXACT_MATCH": 0,
         "NOISE_ONLY_DIFF": 0,
@@ -138,11 +142,19 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
             "timestamp": time.time(),
         }
 
-    diff = DeepDiff(p_norm, c_norm, ignore_order=False)
+    is_write = primary_msg.get("event_type") == "write_replay" or candidate_msg.get("event_type") == "write_replay"
+    if is_write:
+        p_compare: Any = {"http": p_norm, "db": _strip_noise(primary_msg.get("db_row"))}
+        c_compare: Any = {"http": c_norm, "db": _strip_noise(candidate_msg.get("db_row"))}
+    else:
+        p_compare = p_norm
+        c_compare = c_norm
+
+    diff = DeepDiff(p_compare, c_compare, ignore_order=False)
     if not diff:
         verdict = "EXACT_MATCH"
         diff_detail: Any = None
-    elif _is_numeric_format_only_diff(p_norm, c_norm, diff):
+    elif _is_numeric_format_only_diff(p_compare, c_compare, diff):
         verdict = "NOISE_ONLY_DIFF"
         diff_detail = json.loads(diff.to_json())
     else:
@@ -152,6 +164,7 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
     return {
         "request_id": req_id,
         "uri": uri,
+        "traffic_type": "write" if is_write else "read",
         "verdict": verdict,
         "diff": diff_detail,
         "primary_status": p_status,
@@ -217,16 +230,23 @@ def _handle_kafka_message(topic: str, raw_value: bytes) -> None:
         logger.debug("Skipping message without x-request-id on topic %s", topic)
         return
 
+    is_write_topic = topic in (WRITE_PRIMARY_TOPIC, WRITE_CANDIDATE_TOPIC) or payload.get("event_type") == "write_replay"
     role = payload.get("role")
     if role not in ("primary", "candidate"):
-        role = "primary" if topic == PRIMARY_TOPIC else "candidate"
+        role = "primary" if topic in (PRIMARY_TOPIC, WRITE_PRIMARY_TOPIC) else "candidate"
 
     pair: tuple[dict, dict] | None = None
     with _lock:
-        if role == "primary":
-            _stats["total_primary"] += 1
+        if is_write_topic:
+            if role == "primary":
+                _stats["total_write_primary"] += 1
+            else:
+                _stats["total_write_candidate"] += 1
         else:
-            _stats["total_candidate"] += 1
+            if role == "primary":
+                _stats["total_primary"] += 1
+            else:
+                _stats["total_candidate"] += 1
 
         entry = _pending.setdefault(req_id, {"first_seen": time.time()})
         entry[role] = payload
@@ -246,10 +266,12 @@ def _consumer_loop() -> None:
         "group.id": "apisix-shadow-diff-engine",
         "auto.offset.reset": "earliest",
         "allow.auto.create.topics": True,
+        "topic.metadata.refresh.interval.ms": 5000,
     }
     consumer = Consumer(conf)
-    consumer.subscribe([PRIMARY_TOPIC, CANDIDATE_TOPIC])
-    logger.info("Subscribed to topics: %s, %s", PRIMARY_TOPIC, CANDIDATE_TOPIC)
+    topics = [PRIMARY_TOPIC, CANDIDATE_TOPIC, WRITE_PRIMARY_TOPIC, WRITE_CANDIDATE_TOPIC]
+    consumer.subscribe(topics)
+    logger.info("Subscribed to topics: %s", ", ".join(topics))
 
     try:
         while not _stop_event.is_set():
@@ -287,6 +309,8 @@ async def get_stats() -> dict[str, Any]:
         return {
             "total_primary": _stats["total_primary"],
             "total_candidate": _stats["total_candidate"],
+            "total_write_primary": _stats["total_write_primary"],
+            "total_write_candidate": _stats["total_write_candidate"],
             "pending_count": len(_pending),
             "verdicts": dict(_stats["verdicts"]),
         }
@@ -308,6 +332,8 @@ async def reset_state() -> dict[str, str]:
         _results.clear()
         _stats["total_primary"] = 0
         _stats["total_candidate"] = 0
+        _stats["total_write_primary"] = 0
+        _stats["total_write_candidate"] = 0
         for k in _stats["verdicts"]:
             _stats["verdicts"][k] = 0
     if os.path.exists(REPORT_PATH):
