@@ -44,7 +44,7 @@ routes:
         log_format_extra:
           role: "primary"
 
-  # 路由 2：寫入異動路由（明確排除 proxy-mirror，防範重複寫入）
+  # 路由 2：寫入異動路由（明確排除 proxy-mirror，防範重複寫入；改以 kafka-logger 錄製請求與 Primary 回應）
   - id: order-write-primary-only
     uri: /legacy/api/orders/*
     methods: ["POST", "PUT", "DELETE"]
@@ -54,6 +54,23 @@ routes:
         header_name: "X-Request-Id"
         include_in_response: true
         algorithm: "uuid"
+      proxy-rewrite:
+        headers:
+          set:
+            Accept-Encoding: "identity"
+      kafka-logger:
+        brokers:
+          - host: "kafka"
+            port: 9092
+        kafka_topic: "shadow-diff-write-requests"
+        api_version: 2
+        batch_max_size: 1
+        include_req_body: true
+        include_resp_body: true
+        max_req_body_bytes: 524288
+        max_resp_body_bytes: 524288
+        log_format_extra:
+          role: "primary"
 
   # 路由 3：內部影子採集路由（JSON 端點，僅允許本機鏡像子請求）
   - id: order-query-shadow-collector

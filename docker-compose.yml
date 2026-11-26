@@ -12,6 +12,8 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
       mock-legacy-jsp:
         condition: service_started
       mock-springboot:
@@ -42,6 +44,20 @@ services:
       timeout: 5s
       retries: 12
       start_period: 10s
+    networks:
+      - poc-net
+
+  kafka-init:
+    image: apache/kafka:3.9.2
+    container_name: poc-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command:
+      - /bin/sh
+      - -c
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-write-requests --partitions 1 --replication-factor 1
     networks:
       - poc-net
 
