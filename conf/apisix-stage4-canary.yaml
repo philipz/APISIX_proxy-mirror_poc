@@ -1,7 +1,7 @@
 # Stage 4 Canary Write Cutover APISIX Standalone Configuration
 # Generated/managed via: python3 scripts/canary_traffic_split.py
 # - Header rule: X-Canary-Write: always -> 100% Candidate (springboot-upstream)
-# - Weighted rule: 10% Candidate / 90% Primary (legacy-jsp-upstream fallback)
+# - Weighted rule: 5% Candidate / 95% Primary (legacy-jsp-upstream fallback)
 # - Instant rollback: python3 scripts/canary_traffic_split.py --rollback --output conf/apisix-stage4-canary.yaml
 upstreams:
   - id: legacy-jsp-upstream
@@ -49,7 +49,7 @@ routes:
         log_format_extra:
           role: "primary"
 
-  # 路由 2：Stage 4 灰階切寫路由（不掛載 proxy-mirror，以 traffic-split 進行條件／權重切流與秒級回滾）
+  # 路由 2：Stage 4 灰階切寫路由（不掛載 proxy-mirror，並移除 kafka-logger 避免寫入重播迴圈；以 traffic-split 進行條件／權重切流與秒級回滾）
   - id: order-write-primary-only
     uris: ["/legacy/api/orders", "/legacy/api/orders/*"]
     methods: ["POST", "PUT", "DELETE"]
@@ -73,23 +73,10 @@ routes:
                 weight: 100
           - weighted_upstreams:
               - upstream_id: springboot-upstream
-                weight: 10
-              - weight: 90
-      kafka-logger:
-        brokers:
-          - host: "kafka"
-            port: 9092
-        kafka_topic: "shadow-diff-write-requests"
-        api_version: 2
-        batch_max_size: 1
-        include_req_body: true
-        include_resp_body: true
-        max_req_body_bytes: 524288
-        max_resp_body_bytes: 524288
-        log_format_extra:
-          role: "primary"
+                weight: 5
+              - weight: 95
 
-  # 路由 3：內部影子採集路由（JSON 端點，僅允許本機鏡像子請求）
+  # 路由 3：內部影子採集路由（JSON 端點，僅允許本機 Shadow Request）
   - id: order-query-shadow-collector
     uri: /_shadow/legacy/api/orders/*
     methods: ["GET"]

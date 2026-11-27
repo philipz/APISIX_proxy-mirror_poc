@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import urllib.request
 
 from fastapi.testclient import TestClient
 
@@ -17,7 +18,9 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.canary_traffic_split import (
     CANDIDATE_UPSTREAM_ID,
+    DEFAULT_CANARY_WEIGHT,
     PRIMARY_UPSTREAM_ID,
+    CanarySplitConfig,
     build_stage4_apisix_config,
     select_write_upstream,
     write_stage4_config,
@@ -28,8 +31,11 @@ from scripts.reverse_sync_guardrail import (
     verify_reverse_sync_consistency,
 )
 
+DEFAULT_APISIX_URL = os.getenv("APISIX_URL", "http://127.0.0.1:9080")
 
-def _load_app_module(name: str, rel_path: str):
+
+def load_app_module(name: str, rel_path: str):
+    """Dynamically load a repository Python module by relative path."""
     spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -54,6 +60,94 @@ def _dispatch_write(
     return upstream, resp
 
 
+def _http_json_request(
+    base_url: str,
+    method: str,
+    path: str,
+    headers: dict[str, str] | None = None,
+    json_body: dict | None = None,
+    timeout: float = 10.0,
+) -> tuple[int, dict]:
+    url = f"{base_url.rstrip('/')}{path}"
+    req_headers = dict(headers or {})
+    data = None
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        req_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+        body = json.loads(raw) if raw else {}
+        return resp.status, body
+
+
+def run_live_verification(apisix_url: str = DEFAULT_APISIX_URL) -> dict:
+    """Send live Stage 4 canary HTTP requests through APISIX (conf/apisix-stage4-canary.yaml)."""
+    canary_headers = {"X-Canary-Write": "always"}
+
+    print(f"[1] Sending live canary POST via {apisix_url}/legacy/api/orders (X-Canary-Write: always)...")
+    post_status, post_body = _http_json_request(
+        apisix_url,
+        "POST",
+        "/legacy/api/orders",
+        headers=canary_headers,
+        json_body={
+            "customerName": "Live-Canary-User",
+            "amount": 3000,
+            "tax": 150,
+            "total": 3150,
+            "status": "CREATED",
+        },
+    )
+    assert post_status == 200, f"Expected HTTP 200 from live canary POST, got {post_status}"
+    candidate_order_id = str(post_body["orderId"])
+    assert int(candidate_order_id) >= 50001, (
+        f"Expected Candidate ID (>= 50001) with X-Canary-Write: always, got {candidate_order_id}"
+    )
+
+    print(f"[2] Sending live canary PUT /legacy/api/orders/{candidate_order_id}...")
+    put_status, put_body = _http_json_request(
+        apisix_url,
+        "PUT",
+        f"/legacy/api/orders/{candidate_order_id}",
+        headers=canary_headers,
+        json_body={
+            "customerName": "Live-Canary-User",
+            "amount": 3200,
+            "tax": 160,
+            "total": 3360,
+            "status": "PAID",
+        },
+    )
+    assert put_status == 200 and put_body.get("total") == 3360 and put_body.get("status") == "PAID"
+
+    print(f"[3] Sending live canary DELETE /legacy/api/orders/{candidate_order_id}...")
+    del_status, _ = _http_json_request(
+        apisix_url,
+        "DELETE",
+        f"/legacy/api/orders/{candidate_order_id}",
+        headers=canary_headers,
+    )
+    assert del_status == 200
+
+    print(f"[4] Checking baseline GET {apisix_url}/legacy/api/orders/1001...")
+    get_status, get_body = _http_json_request(apisix_url, "GET", "/legacy/api/orders/1001")
+    assert get_status == 200
+
+    summary = {
+        "mode": "live",
+        "apisix_url": apisix_url,
+        "canary_order_id": candidate_order_id,
+        "canary_post_status": post_status,
+        "canary_put_status": put_status,
+        "canary_delete_status": del_status,
+        "baseline_get_status": get_status,
+        "baseline_get_total": get_body.get("total"),
+    }
+    print("\nALL LIVE STAGE 4 CANARY APISIX CHECKS PASSED!")
+    return summary
+
+
 def run_offline_verification(work_dir: Path | None = None) -> dict:
     """Verify Stage 4 canary traffic-split, reverse sync guardrail, and instant rollback end-to-end."""
     temp_ctx = tempfile.TemporaryDirectory(prefix="ticket06-canary-") if work_dir is None else None
@@ -76,24 +170,27 @@ def run_offline_verification(work_dir: Path | None = None) -> dict:
         os.environ["SHADOW_DB_PATH"] = str(shadow_db)
         os.environ["SIDE_EFFECT_ADAPTER"] = "noop"
 
-        primary_mod = _load_app_module("verify_t06_primary_app", "mock-legacy-jsp/app.py")
-        candidate_mod = _load_app_module("verify_t06_candidate_app", "mock-springboot/app.py")
+        primary_mod = load_app_module("verify_t06_primary_app", "mock-legacy-jsp/app.py")
+        candidate_mod = load_app_module("verify_t06_candidate_app", "mock-springboot/app.py")
         primary_client = TestClient(primary_mod.app)
         candidate_client = TestClient(candidate_mod.app)
 
-        print("[2] Enabling Stage 4 APISIX traffic-split canary (10% Candidate + X-Canary-Write: always)...")
-        write_stage4_config(
-            output_path=canary_yaml_path,
-            candidate_weight=10,
+        print(
+            f"[2] Enabling Stage 4 APISIX traffic-split canary "
+            f"({DEFAULT_CANARY_WEIGHT}% Candidate + X-Canary-Write: always)..."
+        )
+        canary_split = CanarySplitConfig(
+            candidate_weight=DEFAULT_CANARY_WEIGHT,
             enable_header_routing=True,
         )
-        canary_cfg = build_stage4_apisix_config(candidate_weight=10, enable_header_routing=True)
+        write_stage4_config(output_path=canary_yaml_path, split_config=canary_split)
+        canary_cfg = build_stage4_apisix_config(split_config=canary_split)
 
         canary_header_upstream = select_write_upstream(
             canary_cfg, headers={"X-Canary-Write": "always"}, bucket=95
         )
         canary_weighted_candidate_upstream = select_write_upstream(
-            canary_cfg, headers={}, bucket=5
+            canary_cfg, headers={}, bucket=2
         )
         canary_weighted_primary_upstream = select_write_upstream(
             canary_cfg, headers={}, bucket=50
@@ -190,12 +287,9 @@ def run_offline_verification(work_dir: Path | None = None) -> dict:
         )
 
         print("[5] Executing Instant Rollback (traffic-split -> 100% Primary, header routing disabled)...")
-        write_stage4_config(
-            output_path=canary_yaml_path,
-            candidate_weight=0,
-            enable_header_routing=False,
-        )
-        rollback_cfg = build_stage4_apisix_config(candidate_weight=0, enable_header_routing=False)
+        rollback_split = CanarySplitConfig(candidate_weight=0, enable_header_routing=False)
+        write_stage4_config(output_path=canary_yaml_path, split_config=rollback_split)
+        rollback_cfg = build_stage4_apisix_config(split_config=rollback_split)
         rollback_upstream = select_write_upstream(
             rollback_cfg, headers={"X-Canary-Write": "always"}, bucket=0
         )
@@ -243,6 +337,7 @@ def run_offline_verification(work_dir: Path | None = None) -> dict:
         assert p_read_1001["total"] == 1050 and c_read_1001["total"] == 1050
 
         summary = {
+            "mode": "offline",
             "canary_header_upstream": canary_header_upstream,
             "canary_weighted_candidate_upstream": canary_weighted_candidate_upstream,
             "canary_weighted_primary_upstream": canary_weighted_primary_upstream,
@@ -272,12 +367,27 @@ def main() -> None:
         description="Verify Stage 4 canary write cutover (traffic-split), reverse sync guardrail, and instant rollback."
     )
     parser.add_argument(
+        "--mode",
+        choices=["offline", "live"],
+        default="offline",
+        help="Verification mode: 'offline' (local SQLite + TestClient) or 'live' (HTTP via APISIX).",
+    )
+    parser.add_argument(
+        "--apisix-url",
+        default=DEFAULT_APISIX_URL,
+        help="APISIX gateway URL for --mode live.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print verification summary as JSON.",
     )
     args = parser.parse_args()
-    summary = run_offline_verification()
+    summary = (
+        run_live_verification(apisix_url=args.apisix_url)
+        if args.mode == "live"
+        else run_offline_verification()
+    )
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
 

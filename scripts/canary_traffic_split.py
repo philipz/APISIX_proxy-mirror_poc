@@ -3,6 +3,7 @@
 
 import argparse
 import copy
+from dataclasses import dataclass
 from pathlib import Path
 import yaml
 
@@ -13,26 +14,73 @@ DEFAULT_STAGE4_CONFIG = REPO_ROOT / "conf" / "apisix-stage4-canary.yaml"
 WRITE_ROUTE_ID = "order-write-primary-only"
 PRIMARY_UPSTREAM_ID = "legacy-jsp-upstream"
 CANDIDATE_UPSTREAM_ID = "springboot-upstream"
+DEFAULT_CANARY_WEIGHT = 5
 DEFAULT_CANARY_HEADER = "X-Canary-Write"
 DEFAULT_CANARY_HEADER_VALUE = "always"
+
+
+@dataclass(frozen=True)
+class CanarySplitConfig:
+    """Configuration parameters for Stage 4 APISIX Write traffic-split."""
+
+    candidate_weight: int = DEFAULT_CANARY_WEIGHT
+    enable_header_routing: bool = True
+    canary_header: str = DEFAULT_CANARY_HEADER
+    canary_header_value: str = DEFAULT_CANARY_HEADER_VALUE
+    base_config_path: Path | str = DEFAULT_BASE_CONFIG
 
 
 def _header_to_nginx_var(header_name: str) -> str:
     return "http_" + header_name.strip().lower().replace("-", "_")
 
 
+def _resolve_split_config(
+    split_config: CanarySplitConfig | None = None,
+    *,
+    candidate_weight: int | None = None,
+    enable_header_routing: bool | None = None,
+    canary_header: str | None = None,
+    canary_header_value: str | None = None,
+    base_config_path: Path | str | None = None,
+) -> CanarySplitConfig:
+    base = split_config or CanarySplitConfig()
+    return CanarySplitConfig(
+        candidate_weight=base.candidate_weight if candidate_weight is None else candidate_weight,
+        enable_header_routing=(
+            base.enable_header_routing if enable_header_routing is None else enable_header_routing
+        ),
+        canary_header=base.canary_header if canary_header is None else canary_header,
+        canary_header_value=(
+            base.canary_header_value if canary_header_value is None else canary_header_value
+        ),
+        base_config_path=base.base_config_path if base_config_path is None else base_config_path,
+    )
+
+
 def build_stage4_apisix_config(
-    candidate_weight: int = 10,
-    enable_header_routing: bool = True,
-    canary_header: str = DEFAULT_CANARY_HEADER,
-    canary_header_value: str = DEFAULT_CANARY_HEADER_VALUE,
-    base_config_path: Path | str = DEFAULT_BASE_CONFIG,
+    split_config: CanarySplitConfig | None = None,
+    *,
+    candidate_weight: int | None = None,
+    enable_header_routing: bool | None = None,
+    canary_header: str | None = None,
+    canary_header_value: str | None = None,
+    base_config_path: Path | str | None = None,
 ) -> dict:
     """Build an APISIX 3.x Standalone config with Stage 4 write traffic-split rules."""
-    if not (0 <= candidate_weight <= 100):
-        raise ValueError(f"candidate_weight must be between 0 and 100, got {candidate_weight}")
+    cfg = _resolve_split_config(
+        split_config,
+        candidate_weight=candidate_weight,
+        enable_header_routing=enable_header_routing,
+        canary_header=canary_header,
+        canary_header_value=canary_header_value,
+        base_config_path=base_config_path,
+    )
+    if not (0 <= cfg.candidate_weight <= 100):
+        raise ValueError(
+            f"candidate_weight must be between 0 and 100, got {cfg.candidate_weight}"
+        )
 
-    raw = Path(base_config_path).read_text(encoding="utf-8")
+    raw = Path(cfg.base_config_path).read_text(encoding="utf-8")
     config = copy.deepcopy(yaml.safe_load(raw))
 
     write_route = None
@@ -41,20 +89,26 @@ def build_stage4_apisix_config(
             write_route = route
             break
     if write_route is None:
-        raise ValueError(f"Route {WRITE_ROUTE_ID!r} not found in {base_config_path}")
+        raise ValueError(f"Route {WRITE_ROUTE_ID!r} not found in {cfg.base_config_path}")
 
     plugins = write_route.setdefault("plugins", {})
     # Guardrail: Write route must never enable proxy-mirror
     plugins.pop("proxy-mirror", None)
+    # Guardrail: Stage 4 removes kafka-logger write-recording to prevent write-replay-worker loops
+    plugins.pop("kafka-logger", None)
 
     rules: list[dict] = []
-    if enable_header_routing:
+    if cfg.enable_header_routing:
         rules.append(
             {
                 "match": [
                     {
                         "vars": [
-                            [_header_to_nginx_var(canary_header), "==", canary_header_value]
+                            [
+                                _header_to_nginx_var(cfg.canary_header),
+                                "==",
+                                cfg.canary_header_value,
+                            ]
                         ]
                     }
                 ],
@@ -67,13 +121,13 @@ def build_stage4_apisix_config(
             }
         )
 
-    primary_weight = 100 - candidate_weight
+    primary_weight = 100 - cfg.candidate_weight
     rules.append(
         {
             "weighted_upstreams": [
                 {
                     "upstream_id": CANDIDATE_UPSTREAM_ID,
-                    "weight": candidate_weight,
+                    "weight": cfg.candidate_weight,
                 },
                 {
                     # Omitting upstream_id routes to the route's default upstream_id (legacy-jsp-upstream)
@@ -95,14 +149,17 @@ def render_apisix_yaml(config: dict) -> str:
 
 def write_stage4_config(
     output_path: Path | str = DEFAULT_STAGE4_CONFIG,
-    candidate_weight: int = 10,
-    enable_header_routing: bool = True,
-    canary_header: str = DEFAULT_CANARY_HEADER,
-    canary_header_value: str = DEFAULT_CANARY_HEADER_VALUE,
-    base_config_path: Path | str = DEFAULT_BASE_CONFIG,
+    split_config: CanarySplitConfig | None = None,
+    *,
+    candidate_weight: int | None = None,
+    enable_header_routing: bool | None = None,
+    canary_header: str | None = None,
+    canary_header_value: str | None = None,
+    base_config_path: Path | str | None = None,
 ) -> Path:
     """Generate and persist Stage 4 APISIX Standalone YAML config."""
     cfg = build_stage4_apisix_config(
+        split_config=split_config,
         candidate_weight=candidate_weight,
         enable_header_routing=enable_header_routing,
         canary_header=canary_header,
@@ -189,7 +246,7 @@ def main() -> None:
     parser.add_argument(
         "--candidate-weight",
         type=int,
-        default=10,
+        default=DEFAULT_CANARY_WEIGHT,
         help="Percentage weight (0-100) routed to Candidate (springboot-upstream).",
     )
     parser.add_argument(
@@ -214,15 +271,21 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    candidate_weight = 0 if args.rollback else args.candidate_weight
-    enable_header = False if args.rollback else (not args.disable_header_routing)
-    out = write_stage4_config(
-        output_path=args.output,
-        candidate_weight=candidate_weight,
-        enable_header_routing=enable_header,
+    split_cfg = CanarySplitConfig(
+        candidate_weight=0 if args.rollback else args.candidate_weight,
+        enable_header_routing=False if args.rollback else (not args.disable_header_routing),
         base_config_path=args.base_config,
     )
-    mode_label = "ROLLBACK (100% Primary)" if args.rollback else f"CANARY ({candidate_weight}% Candidate / {100 - candidate_weight}% Primary, header={enable_header})"
+    out = write_stage4_config(output_path=args.output, split_config=split_cfg)
+    mode_label = (
+        "ROLLBACK (100% Primary)"
+        if args.rollback
+        else (
+            f"CANARY ({split_cfg.candidate_weight}% Candidate / "
+            f"{100 - split_cfg.candidate_weight}% Primary, "
+            f"header={split_cfg.enable_header_routing})"
+        )
+    )
     print(f"Wrote {out} [{mode_label}]")
 
 

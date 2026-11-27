@@ -123,10 +123,10 @@ flowchart LR
     Client["用戶端 / 測試流量"] -->|"POST / PUT / DELETE<br/>/legacy/api/orders*"| APISIX
 
     subgraph APISIX["Apache APISIX Standalone (conf/apisix-stage4-canary.yaml)"]
-        W["order-write-primary-only<br/>request-id → proxy-rewrite → traffic-split → kafka-logger<br/>(嚴禁掛載 proxy-mirror)"]
+        W["order-write-primary-only<br/>request-id → proxy-rewrite → traffic-split<br/>(嚴禁掛載 proxy-mirror，並移除 kafka-logger 避免重播迴圈)"]
     end
 
-    W -->|"預設權重 (90% → 0%)<br/>或秒級回滾 (100%)"| P["mock-legacy-jsp (Primary)"]
+    W -->|"預設權重 (95% → 0%)<br/>或秒級回滾 (100%)"| P["mock-legacy-jsp (Primary)"]
     W -->|"X-Canary-Write: always<br/>或灰階權重 (5% → 100%)"| C["mock-springboot (Candidate)"]
 
     P --> PDB[("Primary DB<br/>id_seq: 10001+")]
@@ -168,12 +168,13 @@ sequenceDiagram
 1. **前置追平與號段隔離**：
    - 切流前以基準快照或正向 CDC 將 **Candidate** DB 與 **Primary** DB 追平。
    - **Primary** 與 **Candidate** 採用互不重疊的自增主鍵號段（PoC 中 **Primary** 為 `10001+`、**Candidate** 為 `50001+`；生產環境採奇偶步長、獨立號段或 UUID / Snowflake），從源頭杜絕反向同步時的主鍵衝突。
-2. **開啟反向同步護欄**：
-   - 透過 [scripts/reverse_sync_guardrail.py](scripts/reverse_sync_guardrail.py)（生產環境對應雙向防迴圈 CDC，例如 Debezium + 來源標記過濾）持續將 **Candidate** DB 的 `POST` / `PUT` / `DELETE` 變更回寫至 **Primary** DB，且不覆蓋僅由 **Primary** 產生的資料列。
+2. **停止寫入重播並開啟反向同步護欄**：
+   - 進入 Stage 4 前必須先停止 `write-replay-worker`，並於 [conf/apisix-stage4-canary.yaml](conf/apisix-stage4-canary.yaml) 的 `order-write-primary-only` 路由移除 `kafka-logger` 寫入錄製外掛，避免切往 **Candidate** 的真實寫入再次被錄製並重複重播形成重播迴圈。
+   - 透過 [scripts/reverse_sync_guardrail.py](scripts/reverse_sync_guardrail.py)（支援 `--watch --interval 1.0 --state-file ...` 持續輪詢模式；生產環境對應雙向防迴圈 CDC，例如 Debezium + 來源標記過濾）在初始化時鎖定基準快照，持續將 **Candidate** DB 新增／更新／刪除的變更回寫至 **Primary** DB，不覆蓋未異動之基準列與僅由 **Primary** 產生的資料列，遇主鍵衝突時則直接略過並告警。
 3. **套用 `traffic-split` 灰階切流組態**：
-   - 預設階段（Stage 1～3）維持 [conf/apisix.yaml](conf/apisix.yaml) 不變；進入 Stage 4 時使用 [conf/apisix-stage4-canary.yaml](conf/apisix-stage4-canary.yaml) 或以 [scripts/canary_traffic_split.py](scripts/canary_traffic_split.py) 動態調整比例：
+   - 預設階段（Stage 1～3）維持 [conf/apisix.yaml](conf/apisix.yaml) 不變；進入 Stage 4 時可透過 `APISIX_CONFIG_FILE=./conf/apisix-stage4-canary.yaml docker compose up -d apisix` 切換至 [conf/apisix-stage4-canary.yaml](conf/apisix-stage4-canary.yaml)，或以 [scripts/canary_traffic_split.py](scripts/canary_traffic_split.py) 動態調整比例：
      - 條件導流：`X-Canary-Write: always` 導向 `springboot-upstream`（**Candidate**）供內部驗證。
-     - 權重放量：`python3 scripts/canary_traffic_split.py --candidate-weight 10`（逐步調整 `5 → 25 → 50 → 100`）。
+     - 權重放量：`python3 scripts/canary_traffic_split.py --candidate-weight 5`（預設初始比例為 `5%` **Candidate** / `95%` **Primary**，依序逐步調整 `5% → 25% → 50% → 100%`）。
    - **Candidate** 服務於 Stage 4 同時相容 `/legacy/api/orders*` 與 `/api/v1/orders*` 路徑，確保 APISIX `traffic-split` 直接切往 `springboot-upstream` 時無需額外改寫主路由 URI。
 4. **秒級無損回滾**：
    - 異常發生時執行 `python3 scripts/canary_traffic_split.py --rollback`，將 `traffic-split` 權重瞬間調為 **Candidate** `0` / **Primary** `100` 並停用測試 Header 導流規則。
