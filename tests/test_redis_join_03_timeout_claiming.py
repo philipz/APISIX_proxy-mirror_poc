@@ -16,7 +16,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
-from test_redis_join_02_redis_store import FakeRedis, _assert_valid_lua_syntax  # noqa: E402
+from fake_redis import FakeRedis, _assert_valid_lua_syntax  # noqa: E402
 
 
 def _load_module(name: str, rel_path: str):
@@ -328,3 +328,180 @@ def test_concurrent_multi_instance_claim_expired_strictly_once_and_preserves_une
     assert stats["pending_count"] == num_unexpired
     assert stats["verdicts"][store_mod.VERDICT_SHADOW_MISSING] == num_expired
     assert stores[0].get_report(limit=200)["mismatch_count"] == num_expired
+
+
+def test_upsert_and_pair_runs_lua_before_index_and_deadline_and_handles_boundary_interleaving() -> None:
+    store_mod = _load_module("diff_state_store_t03_ordering", "diff-engine/state_store.py")
+
+    class RecordingFakeRedis(FakeRedis):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ops: list[str] = []
+
+        def sadd(self, key: str, *values: str) -> int:
+            self.ops.append(f"sadd:{key}")
+            return super().sadd(key, *values)
+
+        def srem(self, key: str, *values: str) -> int:
+            self.ops.append(f"srem:{key}")
+            return super().srem(key, *values)
+
+        def zadd(self, key: str, mapping: dict[str, float], nx: bool = False) -> int:
+            self.ops.append(f"zadd:{key}")
+            return super().zadd(key, mapping, nx=nx)
+
+        def zrem(self, key: str, *members: str) -> int:
+            self.ops.append(f"zrem:{key}")
+            return super().zrem(key, *members)
+
+        def _execute_upsert_and_pair(self, *, keys: list[str], args: list[Any]) -> str | None:
+            self.ops.append("lua:upsert_and_pair")
+            return super()._execute_upsert_and_pair(keys=keys, args=args)
+
+    fake = RecordingFakeRedis()
+    store = store_mod.RedisStateStore(client=fake)
+
+    p1 = {"role": "primary", "request": {"uri": "/api/v1/orders/1"}}
+    c1 = {"role": "candidate", "request": {"uri": "/api/v1/orders/1"}}
+
+    # 1. Waiting arrival executes UPSERT_AND_PAIR_LUA before SADD and ZADD
+    assert store.upsert_and_pair("ord-1", "primary", "read", p1, now=100.0, ttl_seconds=15.0) is None
+    assert fake.ops.index("lua:upsert_and_pair") < fake.ops.index("sadd:diff:pending_type:read")
+    assert fake.ops.index("lua:upsert_and_pair") < fake.ops.index("zadd:diff:deadlines")
+
+    # 2. Paired arrival executes UPSERT_AND_PAIR_LUA and never calls SADD or ZADD
+    fake.ops.clear()
+    pair = store.upsert_and_pair("ord-1", "candidate", "read", c1, now=101.0, ttl_seconds=15.0)
+    assert pair == (p1, c1)
+    assert fake.ops[0] == "lua:upsert_and_pair"
+    assert not any(op.startswith(("sadd:", "zadd:")) for op in fake.ops)
+    assert "zrem:diff:deadlines" in fake.ops
+    assert fake.zcard("diff:deadlines") == 0
+    assert fake.smembers("diff:pending_type:read") == set()
+
+    # 3. Boundary interleaving: sweeper ZREMs deadline, then opposite side pairs before POP_PENDING_LUA
+    assert store.upsert_and_pair("race-1", "primary", "read", p1, now=200.0, ttl_seconds=10.0) is None
+    claimed_ids = store._claim_expired_script(keys=["diff:deadlines"], args=["215.0", "10"])
+    assert claimed_ids == ["race-1"]
+
+    # Opposite side arrives before sweeper runs POP_PENDING_LUA -> pairs cleanly without re-adding deadline
+    paired_race = store.upsert_and_pair("race-1", "candidate", "read", c1, now=215.0, ttl_seconds=10.0)
+    assert paired_race == (p1, c1)
+    assert store._pop_pending_script(keys=["diff:pending:race-1"], args=[]) is None
+    assert fake.zcard("diff:deadlines") == 0
+    assert fake.smembers("diff:pending_type:read") == set()
+    assert fake.smembers("diff:pending_type:write") == set()
+
+    # 4. Concurrent pairing interleaving: waiting side registers index/deadline after opposite side paired
+    fake2 = FakeRedis()
+    store2 = store_mod.RedisStateStore(client=fake2)
+    orig_zadd = fake2.zadd
+
+    def _pair_during_zadd(key: str, mapping: dict[str, float], nx: bool = False) -> int:
+        res = orig_zadd(key, mapping, nx=nx)
+        # Simulate opposite side pairing and deleting diff:pending:race-2 before waiting side finishes
+        fake2.delete("diff:pending:race-2")
+        return res
+
+    fake2.zadd = _pair_during_zadd  # type: ignore[method-assign]
+    assert store2.upsert_and_pair("race-2", "primary", "read", p1, now=300.0, ttl_seconds=10.0) is None
+    assert fake2.zcard("diff:deadlines") == 0
+    assert fake2.smembers("diff:pending_type:read") == set()
+    assert store2.get_stats()["pending_count"] == 0
+
+
+def test_consumer_loop_throttles_timeout_sweeps_by_interval(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("STATE_STORE_BACKEND", "memory")
+    monkeypatch.setenv("TIMEOUT_SWEEP_INTERVAL_SECONDS", "1.0")
+    monkeypatch.setenv("REPORT_PATH", str(tmp_path / "diff-results.jsonl"))
+    monkeypatch.setenv("DIFF_ENGINE_INSTANCE_ID", "throttle-inst")
+
+    app_mod = _load_module("diff_engine_t03_throttle", "diff-engine/app.py")
+    assert app_mod.TIMEOUT_SWEEP_INTERVAL_SECONDS == pytest.approx(1.0)
+
+    class DummyMsg:
+        def __init__(self, topic: str, payload: dict[str, Any]) -> None:
+            self._topic = topic
+            self._value = json.dumps(payload).encode("utf-8")
+
+        def error(self):
+            return None
+
+        def topic(self) -> str:
+            return self._topic
+
+        def value(self) -> bytes:
+            return self._value
+
+    # Sequence of poll results and corresponding monotonic clock readings:
+    # initial last_sweep = 100.0
+    # 5 rapid messages at 100.1..100.5 -> NO sweeps
+    # poll timeout (None) at 101.2 -> 1st sweep (last_sweep = 101.2)
+    # rapid message at 101.6 -> NO sweep
+    # poll timeout (None) at 102.3 -> 2nd sweep (last_sweep = 102.3), then stop
+    msg_template = {
+        "role": "primary",
+        "request": {"uri": "/api/v1/orders/1", "headers": {"x-request-id": "req-throttle"}},
+        "response": {"status": 200, "body": "{}"},
+        "latency": 1.0,
+    }
+    poll_events: list[tuple[float, DummyMsg | None]] = [
+        (100.1, DummyMsg("shadow-diff-primary", msg_template)),
+        (100.2, DummyMsg("shadow-diff-primary", msg_template)),
+        (100.3, DummyMsg("shadow-diff-primary", msg_template)),
+        (100.4, DummyMsg("shadow-diff-primary", msg_template)),
+        (100.5, DummyMsg("shadow-diff-primary", msg_template)),
+        (101.2, None),
+        (101.6, DummyMsg("shadow-diff-primary", msg_template)),
+        (102.3, None),
+    ]
+    monotonic_clock = [100.0]
+
+    class FakeConsumer:
+        def __init__(self, _conf: dict[str, Any]) -> None:
+            self._idx = 0
+            self.closed = False
+
+        def subscribe(self, _topics: list[str]) -> None:
+            pass
+
+        def poll(self, _timeout: float):
+            if self._idx >= len(poll_events):
+                app_mod._stop_event.set()
+                return None
+            ts, msg = poll_events[self._idx]
+            self._idx += 1
+            monotonic_clock[0] = ts
+            if self._idx >= len(poll_events):
+                app_mod._stop_event.set()
+            return msg
+
+        def close(self) -> None:
+            self.closed = True
+
+    claim_calls: list[float] = []
+    orig_claim = app_mod.state_store.claim_expired
+
+    def _spy_claim_expired(now: float, ttl_seconds: float, batch_size: int = 100):
+        claim_calls.append(monotonic_clock[0])
+        return orig_claim(now=now, ttl_seconds=ttl_seconds, batch_size=batch_size)
+
+    monkeypatch.setattr(app_mod, "Consumer", FakeConsumer)
+    monkeypatch.setattr(app_mod.time, "monotonic", lambda: monotonic_clock[0])
+    monkeypatch.setattr(app_mod.state_store, "claim_expired", _spy_claim_expired)
+    app_mod._stop_event.clear()
+
+    app_mod._consumer_loop()
+
+    # Only swept when >= 1.0s elapsed (at 101.2 and 102.3), not on every message
+    assert claim_calls == [101.2, 102.3]
+
+    # Direct calls to _flush_expired_pending remain unthrottled for tests
+    app_mod._flush_expired_pending()
+    assert len(claim_calls) == 3
+
+
+def test_fake_redis_register_script_rejects_unknown_lua() -> None:
+    fake = FakeRedis()
+    with pytest.raises(ValueError, match="Unsupported Lua script"):
+        fake.register_script("return redis.call('GET', KEYS[1])")

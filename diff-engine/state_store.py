@@ -113,6 +113,11 @@ def _normalize_traffic_type(traffic_type: str | None) -> str:
     return traffic_type if traffic_type in TRAFFIC_TYPES else TRAFFIC_TYPE_READ
 
 
+def _decode_str(value: Any) -> str:
+    """Decode bytes values from Redis responses as UTF-8 strings."""
+    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+
+
 def _filter_and_limit_results(
     items: list[dict[str, Any]],
     limit: int,
@@ -472,9 +477,11 @@ class RedisStateStore(DiffStateStore):
 
     @staticmethod
     def _decode_json_item(raw: Any) -> dict[str, Any]:
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8")
-        return json.loads(raw)
+        return json.loads(_decode_str(raw))
+
+    def _clear_pending_type_index(self, req_id: str) -> None:
+        self._client.srem(KEY_PENDING_TYPE_READ, req_id)
+        self._client.srem(KEY_PENDING_TYPE_WRITE, req_id)
 
     def upsert_and_pair(
         self,
@@ -491,15 +498,15 @@ class RedisStateStore(DiffStateStore):
         opposite_role = "candidate" if role == "primary" else "primary"
         expire_seconds = max(1, int(math.ceil(ttl_seconds)) + self._ttl_buffer_seconds)
         payload_json = json.dumps(payload, ensure_ascii=False)
+        pending_key = self._pending_key(req_id)
 
-        # Update cluster-safe independent keys before the single-key atomic Lua script
-        # so that SREM/ZREM on pairing always runs after both sides' SADD/ZADD.
         self._client.hincrby(KEY_STATS, self._counter_field(role, normalized_type), 1)
-        self._client.sadd(self._pending_type_key(normalized_type), req_id)
-        self._client.zadd(KEY_DEADLINES, {req_id: float(now) + float(ttl_seconds)}, nx=True)
 
+        # Execute the single-key atomic Lua script BEFORE mutating diff:deadlines or
+        # diff:pending_type:* so a sweeper can never claim a deadline before the pending
+        # hash exists, and paired arrivals never leave orphan deadline/index entries.
         opposite_raw = self._upsert_and_pair_script(
-            keys=[self._pending_key(req_id)],
+            keys=[pending_key],
             args=[
                 role,
                 opposite_role,
@@ -511,13 +518,19 @@ class RedisStateStore(DiffStateStore):
         )
 
         if opposite_raw is None:
+            self._client.sadd(self._pending_type_key(normalized_type), req_id)
             if normalized_type == TRAFFIC_TYPE_WRITE:
                 self._client.srem(KEY_PENDING_TYPE_READ, req_id)
+            self._client.zadd(KEY_DEADLINES, {req_id: float(now) + float(ttl_seconds)}, nx=True)
+            # If the opposite side paired and deleted the pending hash between Lua and
+            # index/deadline registration, clean up the stale entries immediately.
+            if not self._client.hexists(pending_key, role):
+                self._client.zrem(KEY_DEADLINES, req_id)
+                self._clear_pending_type_index(req_id)
             return None
 
         self._client.zrem(KEY_DEADLINES, req_id)
-        self._client.srem(KEY_PENDING_TYPE_READ, req_id)
-        self._client.srem(KEY_PENDING_TYPE_WRITE, req_id)
+        self._clear_pending_type_index(req_id)
         opposite_payload = self._decode_json_item(opposite_raw)
         if role == "primary":
             return payload, opposite_payload
@@ -528,19 +541,9 @@ class RedisStateStore(DiffStateStore):
         if not raw_pairs:
             return {}
         if isinstance(raw_pairs, dict):
-            return {
-                (k.decode("utf-8") if isinstance(k, bytes) else str(k)): (
-                    v.decode("utf-8") if isinstance(v, bytes) else str(v)
-                )
-                for k, v in raw_pairs.items()
-            }
-        decoded: dict[str, str] = {}
+            return {_decode_str(k): _decode_str(v) for k, v in raw_pairs.items()}
         it = iter(raw_pairs)
-        for k, v in zip(it, it):
-            ks = k.decode("utf-8") if isinstance(k, bytes) else str(k)
-            vs = v.decode("utf-8") if isinstance(v, bytes) else str(v)
-            decoded[ks] = vs
-        return decoded
+        return {_decode_str(k): _decode_str(v) for k, v in zip(it, it)}
 
     def claim_expired(
         self,
@@ -558,10 +561,9 @@ class RedisStateStore(DiffStateStore):
 
         expired: list[dict[str, Any]] = []
         for raw_id in raw_ids:
-            req_id = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
+            req_id = _decode_str(raw_id)
             raw_fields = self._pop_pending_script(keys=[self._pending_key(req_id)], args=[])
-            self._client.srem(KEY_PENDING_TYPE_READ, req_id)
-            self._client.srem(KEY_PENDING_TYPE_WRITE, req_id)
+            self._clear_pending_type_index(req_id)
             if not raw_fields:
                 continue
 
@@ -599,11 +601,10 @@ class RedisStateStore(DiffStateStore):
 
     def _read_stats_snapshot(self) -> tuple[dict[str, int], dict[str, dict[str, Any]], int]:
         raw_stats = self._client.hgetall(KEY_STATS)
-        stats_int: dict[str, int] = {}
-        for k, v in raw_stats.items():
-            key_str = k.decode("utf-8") if isinstance(k, bytes) else str(k)
-            val_str = v.decode("utf-8") if isinstance(v, bytes) else str(v)
-            stats_int[key_str] = int(val_str)
+        stats_int: dict[str, int] = {
+            _decode_str(k): int(_decode_str(v))
+            for k, v in raw_stats.items()
+        }
 
         pending_by_type = {
             TRAFFIC_TYPE_READ: int(self._client.scard(KEY_PENDING_TYPE_READ)),
