@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS id_seq (
 DEFAULT_START_ID = 50001
 
 _state = {
-    "mode": "match",  # match | noise | mismatch | slow | error | side_effect_mismatch
+    "mode": "match",  # match | noise | mismatch | db_mismatch | slow | error | side_effect_mismatch
     "delay_ms": 5000,
     "read_requests": 0,
     "write_requests": 0,
@@ -103,6 +103,10 @@ def _upsert_order(order_id: str, data: dict, method: str, mode: str) -> dict:
             total += 1
             status = "MISMATCHED"
 
+        db_tax = tax + 1 if mode == "db_mismatch" else tax
+        db_total = total + 1 if mode == "db_mismatch" else total
+        db_status = "DB_MISMATCHED" if mode == "db_mismatch" else status
+
         items_json = json.dumps(items, ensure_ascii=False, sort_keys=True)
 
         conn.execute(
@@ -118,7 +122,7 @@ def _upsert_order(order_id: str, data: dict, method: str, mode: str) -> dict:
                 items_json = excluded.items_json,
                 updated_at = excluded.updated_at
             """,
-            (order_id, customer_name, amount, tax, total, status, items_json, created_at, now),
+            (order_id, customer_name, amount, db_tax, db_total, db_status, items_json, created_at, now),
         )
         conn.commit()
 
@@ -136,7 +140,7 @@ def _upsert_order(order_id: str, data: dict, method: str, mode: str) -> dict:
 
 
 class BehaviorConfig(BaseModel):
-    mode: Literal["match", "noise", "mismatch", "slow", "error", "side_effect_mismatch"] = "match"
+    mode: Literal["match", "noise", "mismatch", "db_mismatch", "slow", "error", "side_effect_mismatch"] = "match"
     delay_ms: int = 5000
 
 

@@ -39,21 +39,39 @@ NOISE_FIELDS = {
 }
 MAPPED_ID_FIELDS = {"orderId", "order_id", "id"}
 
+TRAFFIC_TYPE_READ = "read"
+TRAFFIC_TYPE_WRITE = "write"
+TRAFFIC_TYPES = (TRAFFIC_TYPE_READ, TRAFFIC_TYPE_WRITE)
+
+VERDICT_EXACT_MATCH = "EXACT_MATCH"
+VERDICT_NOISE_ONLY_DIFF = "NOISE_ONLY_DIFF"
+VERDICT_BUSINESS_MISMATCH = "BUSINESS_MISMATCH"
+VERDICT_SHADOW_MISSING = "SHADOW_MISSING_OR_TIMEOUT"
+VERDICTS = (
+    VERDICT_EXACT_MATCH,
+    VERDICT_NOISE_ONLY_DIFF,
+    VERDICT_BUSINESS_MISMATCH,
+    VERDICT_SHADOW_MISSING,
+)
+MISMATCH_VERDICTS = (VERDICT_BUSINESS_MISMATCH, VERDICT_SHADOW_MISSING)
+
 _lock = threading.Lock()
 _stop_event = threading.Event()
 _pending: dict[str, dict[str, Any]] = {}
 _results: list[dict[str, Any]] = []
+
+
+def _empty_verdict_counts() -> dict[str, int]:
+    return {verdict: 0 for verdict in VERDICTS}
+
+
 _stats: dict[str, Any] = {
     "total_primary": 0,
     "total_candidate": 0,
     "total_write_primary": 0,
     "total_write_candidate": 0,
-    "verdicts": {
-        "EXACT_MATCH": 0,
-        "NOISE_ONLY_DIFF": 0,
-        "BUSINESS_MISMATCH": 0,
-        "SHADOW_MISSING_OR_TIMEOUT": 0,
-    },
+    "verdicts": _empty_verdict_counts(),
+    "verdicts_by_type": {traffic_type: _empty_verdict_counts() for traffic_type in TRAFFIC_TYPES},
 }
 
 
@@ -146,14 +164,14 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
     p_latency = primary_msg.get("latency", 0)
     c_latency = candidate_msg.get("latency", 0)
     is_write = primary_msg.get("event_type") == "write_replay" or candidate_msg.get("event_type") == "write_replay"
-    traffic_type = "write" if is_write else "read"
+    traffic_type = TRAFFIC_TYPE_WRITE if is_write else TRAFFIC_TYPE_READ
 
     if p_status != c_status:
         return {
             "request_id": req_id,
             "uri": uri,
             "traffic_type": traffic_type,
-            "verdict": "BUSINESS_MISMATCH",
+            "verdict": VERDICT_BUSINESS_MISMATCH,
             "reason": f"status_mismatch: primary={p_status}, candidate={c_status}",
             "diff": {
                 "values_changed": {
@@ -177,7 +195,7 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
             "request_id": req_id,
             "uri": uri,
             "traffic_type": traffic_type,
-            "verdict": "BUSINESS_MISMATCH",
+            "verdict": VERDICT_BUSINESS_MISMATCH,
             "reason": f"parse_error: primary={p_err}, candidate={c_err}",
             "primary_status": p_status,
             "candidate_status": c_status,
@@ -206,13 +224,13 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
 
     diff = DeepDiff(p_compare, c_compare, ignore_order=False)
     if not diff:
-        verdict = "EXACT_MATCH"
+        verdict = VERDICT_EXACT_MATCH
         diff_detail: Any = None
     elif _is_numeric_format_only_diff(p_compare, c_compare, diff):
-        verdict = "NOISE_ONLY_DIFF"
+        verdict = VERDICT_NOISE_ONLY_DIFF
         diff_detail = json.loads(diff.to_json())
     else:
-        verdict = "BUSINESS_MISMATCH"
+        verdict = VERDICT_BUSINESS_MISMATCH
         diff_detail = json.loads(diff.to_json())
 
     return {
@@ -231,17 +249,23 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
 def _record_result(result: dict[str, Any]) -> None:
     """Persist result in memory, JSONL report, and structured logs."""
     verdict = result["verdict"]
+    traffic_type = result.get("traffic_type", TRAFFIC_TYPE_READ)
+    if traffic_type not in TRAFFIC_TYPES:
+        traffic_type = TRAFFIC_TYPE_READ
+    report_dir = os.path.dirname(REPORT_PATH)
     with _lock:
         _stats["verdicts"][verdict] = _stats["verdicts"].get(verdict, 0) + 1
+        type_verdicts = _stats["verdicts_by_type"].setdefault(traffic_type, _empty_verdict_counts())
+        type_verdicts[verdict] = type_verdicts.get(verdict, 0) + 1
         _results.append(result)
         if len(_results) > 2000:
             del _results[: len(_results) - 2000]
+        if report_dir:
+            os.makedirs(report_dir, exist_ok=True)
+        with open(REPORT_PATH, "a", encoding="utf-8") as fp:
+            fp.write(json.dumps(result, ensure_ascii=False) + "\n")
 
-    os.makedirs(os.path.dirname(REPORT_PATH), exist_ok=True)
-    with open(REPORT_PATH, "a", encoding="utf-8") as fp:
-        fp.write(json.dumps(result, ensure_ascii=False) + "\n")
-
-    if verdict in ("BUSINESS_MISMATCH", "SHADOW_MISSING_OR_TIMEOUT"):
+    if verdict in MISMATCH_VERDICTS:
         logger.warning("VERDICT=%s req_id=%s detail=%s", verdict, result["request_id"], result)
     else:
         logger.info("VERDICT=%s req_id=%s uri=%s", verdict, result["request_id"], result.get("uri"))
@@ -261,16 +285,19 @@ def _flush_expired_pending() -> None:
         candidate_msg = entry.get("candidate") or {}
         msg_for_meta = primary_msg if primary_msg else candidate_msg
         uri = msg_for_meta.get("request", {}).get("uri", "")
-        is_write = (
-            primary_msg.get("event_type") == "write_replay"
-            or candidate_msg.get("event_type") == "write_replay"
-        )
+        traffic_type = entry.get("traffic_type")
+        if traffic_type not in TRAFFIC_TYPES:
+            is_write = (
+                primary_msg.get("event_type") == "write_replay"
+                or candidate_msg.get("event_type") == "write_replay"
+            )
+            traffic_type = TRAFFIC_TYPE_WRITE if is_write else TRAFFIC_TYPE_READ
         _record_result(
             {
                 "request_id": req_id,
                 "uri": uri,
-                "traffic_type": "write" if is_write else "read",
-                "verdict": "SHADOW_MISSING_OR_TIMEOUT",
+                "traffic_type": traffic_type,
+                "verdict": VERDICT_SHADOW_MISSING,
                 "reason": "candidate_missing_within_ttl" if "primary" in entry else "primary_missing_within_ttl",
                 "timestamp": now,
             }
@@ -309,7 +336,15 @@ def _handle_kafka_message(topic: str, raw_value: bytes) -> None:
             else:
                 _stats["total_candidate"] += 1
 
-        entry = _pending.setdefault(req_id, {"first_seen": time.time()})
+        entry = _pending.setdefault(
+            req_id,
+            {
+                "first_seen": time.time(),
+                "traffic_type": TRAFFIC_TYPE_WRITE if is_write_topic else TRAFFIC_TYPE_READ,
+            },
+        )
+        if is_write_topic:
+            entry["traffic_type"] = TRAFFIC_TYPE_WRITE
         entry[role] = payload
         if "primary" in entry and "candidate" in entry:
             completed = _pending.pop(req_id)
@@ -363,9 +398,40 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="APISIX Shadow Diff Engine", lifespan=lifespan)
 
 
+def _summarize_traffic_type_locked(
+    traffic_type: str, primary_key: str, candidate_key: str
+) -> dict[str, Any]:
+    """Build summary metrics for a single traffic type while holding _lock."""
+    verdicts = dict(_stats["verdicts_by_type"][traffic_type])
+    pending_count = sum(
+        1
+        for entry in _pending.values()
+        if entry.get("traffic_type", TRAFFIC_TYPE_READ) == traffic_type
+    )
+    return {
+        "total_primary": _stats[primary_key],
+        "total_candidate": _stats[candidate_key],
+        "total_compared": sum(verdicts.values()),
+        "pending_count": pending_count,
+        "verdicts": verdicts,
+    }
+
+
+def _build_traffic_summary_locked() -> dict[str, dict[str, Any]]:
+    """Build READ vs WRITE traffic summary while holding _lock."""
+    return {
+        TRAFFIC_TYPE_READ: _summarize_traffic_type_locked(
+            TRAFFIC_TYPE_READ, "total_primary", "total_candidate"
+        ),
+        TRAFFIC_TYPE_WRITE: _summarize_traffic_type_locked(
+            TRAFFIC_TYPE_WRITE, "total_write_primary", "total_write_candidate"
+        ),
+    }
+
+
 @app.get("/stats")
 async def get_stats() -> dict[str, Any]:
-    """Return aggregated Diff Verdict statistics."""
+    """Return aggregated Diff Verdict statistics separated by READ and WRITE traffic."""
     with _lock:
         return {
             "total_primary": _stats["total_primary"],
@@ -374,15 +440,45 @@ async def get_stats() -> dict[str, Any]:
             "total_write_candidate": _stats["total_write_candidate"],
             "pending_count": len(_pending),
             "verdicts": dict(_stats["verdicts"]),
+            "by_traffic_type": _build_traffic_summary_locked(),
         }
 
 
 @app.get("/results")
-async def get_results(limit: int = 50) -> dict[str, Any]:
-    """Return latest comparison results."""
+async def get_results(
+    limit: int = 50,
+    traffic_type: str | None = None,
+    verdict: str | None = None,
+) -> dict[str, Any]:
+    """Return latest comparison results with optional traffic_type and verdict filters."""
     with _lock:
-        items = _results[-limit:] if limit > 0 else list(_results)
+        items = list(_results)
+    if traffic_type:
+        items = [r for r in items if r.get("traffic_type") == traffic_type]
+    if verdict:
+        items = [r for r in items if r.get("verdict") == verdict]
+    if limit > 0:
+        items = items[-limit:]
     return {"count": len(items), "results": items}
+
+
+@app.get("/report")
+async def get_report(limit: int = 100) -> dict[str, Any]:
+    """Return structured READ/WRITE Diff Verdict summary and mismatch details."""
+    with _lock:
+        summary = _build_traffic_summary_locked()
+        mismatches = [
+            r
+            for r in _results
+            if r.get("verdict") in MISMATCH_VERDICTS
+        ]
+    if limit > 0:
+        mismatches = mismatches[-limit:]
+    return {
+        "summary": summary,
+        "mismatch_count": len(mismatches),
+        "mismatches": mismatches,
+    }
 
 
 @app.post("/reset")
@@ -397,6 +493,9 @@ async def reset_state() -> dict[str, str]:
         _stats["total_write_candidate"] = 0
         for k in _stats["verdicts"]:
             _stats["verdicts"][k] = 0
-    if os.path.exists(REPORT_PATH):
-        os.remove(REPORT_PATH)
+        for t in TRAFFIC_TYPES:
+            for k in _stats["verdicts_by_type"][t]:
+                _stats["verdicts_by_type"][t][k] = 0
+        if os.path.exists(REPORT_PATH):
+            os.remove(REPORT_PATH)
     return {"status": "reset"}
