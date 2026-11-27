@@ -62,7 +62,7 @@ def _next_order_id(db_path: str) -> str:
     return str(next_val)
 
 
-def _upsert_order(order_id: str, data: dict, method: str, require_exists: bool = False) -> dict | None:
+def _upsert_order(order_id: str, data: dict, method: str) -> dict:
     db_path = _db_path()
     _ensure_schema(db_path)
 
@@ -71,8 +71,6 @@ def _upsert_order(order_id: str, data: dict, method: str, require_exists: bool =
             "SELECT created_at FROM orders WHERE order_id = ?",
             (order_id,),
         ).fetchone()
-        if require_exists and existing is None:
-            return None
 
         now = datetime.now(timezone.utc).isoformat()
         created_at = existing[0] if existing and existing[0] else now
@@ -199,7 +197,7 @@ async def create_order(request: Request) -> JSONResponse:
     body = await request.body()
     data = _parse_json_dict(body)
     order_id = _next_order_id(_db_path())
-    persisted = _upsert_order(order_id, data, "POST", require_exists=False)
+    persisted = _upsert_order(order_id, data, "POST")
     return JSONResponse(
         content={
             "ok": True,
@@ -232,12 +230,7 @@ async def write_order(order_id: str, request: Request) -> JSONResponse:
         )
 
     data = _parse_json_dict(body)
-    persisted = _upsert_order(order_id, data, request.method, require_exists=False)
-    if persisted is None:
-        return JSONResponse(
-            status_code=404,
-            content={"ok": False, "error": "Order not found", "orderId": order_id},
-        )
+    persisted = _upsert_order(order_id, data, request.method)
     return JSONResponse(
         content={
             "ok": True,

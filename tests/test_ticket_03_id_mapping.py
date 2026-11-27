@@ -341,4 +341,35 @@ def test_diff_engine_normalizes_mapped_ids_and_timestamps_for_lifecycle(tmp_path
     assert results["req-de-mismatch"]["verdict"] == "BUSINESS_MISMATCH"
 
 
+def test_rewrite_request_body_ids_recursively_rewrites_nested_dict_and_list() -> None:
+    import json
+
+    worker_mod = _load_module("write_replay_worker_nested_t03", "write-replay-worker/worker.py")
+
+    payload = {
+        "orderId": "10001",
+        "meta": {"id": 10001, "unrelatedId": "10001"},
+        "items": [
+            {"order_id": "10001", "sku": "SKU-1"},
+            {"orderId": "99999", "nested": [{"id": "10001"}]},
+        ],
+    }
+
+    rewritten = json.loads(
+        worker_mod.rewrite_request_body_ids(json.dumps(payload), "10001", "50001").decode("utf-8")
+    )
+
+    assert rewritten["orderId"] == "50001"
+    assert rewritten["meta"]["id"] == 50001
+    assert rewritten["meta"]["unrelatedId"] == "10001"
+    assert rewritten["items"][0]["order_id"] == "50001"
+    assert rewritten["items"][1]["orderId"] == "99999"
+    assert rewritten["items"][1]["nested"][0]["id"] == "50001"
+
+    # When candidate_id is None, _encode_body / rewrite_request_body_ids preserves original body
+    encoded = worker_mod._encode_body(payload)
+    assert json.loads(encoded.decode("utf-8")) == payload
+    assert worker_mod.rewrite_request_body_ids(payload, "10001", None) == encoded
+
+
 

@@ -70,31 +70,60 @@ def _coerce_same_type(original: Any, candidate_id: str) -> Any:
     return candidate_id
 
 
-def rewrite_request_body_ids(raw_body: Any, primary_id: str, candidate_id: str | None) -> bytes:
-    """Encode request body and rewrite matching primary_id fields to candidate_id when mapped."""
+_ID_KEYS = ("orderId", "order_id", "id")
+
+
+def _encode_body(raw_body: Any) -> bytes:
+    """Encode request body to bytes without rewriting IDs."""
     if raw_body is None:
         return b""
     if isinstance(raw_body, str):
+        return raw_body.encode("utf-8")
+    if isinstance(raw_body, bytes):
+        return raw_body
+    return json.dumps(raw_body).encode("utf-8")
+
+
+def _rewrite_value(value: Any, primary_id: str, candidate_id: str) -> Any:
+    """Recursively rewrite matching order ID fields inside nested dicts and lists."""
+    if isinstance(value, dict):
+        rewritten: dict[str, Any] = {}
+        for key, item in value.items():
+            if (
+                key in _ID_KEYS
+                and item is not None
+                and not isinstance(item, (dict, list))
+                and str(item) == primary_id
+            ):
+                rewritten[key] = _coerce_same_type(item, candidate_id)
+            else:
+                rewritten[key] = _rewrite_value(item, primary_id, candidate_id)
+        return rewritten
+    if isinstance(value, list):
+        return [_rewrite_value(item, primary_id, candidate_id) for item in value]
+    return value
+
+
+def rewrite_request_body_ids(raw_body: Any, primary_id: str, candidate_id: str | None) -> bytes:
+    """Encode request body and recursively rewrite matching primary_id fields to candidate_id."""
+    if raw_body is None:
+        return b""
+    if candidate_id is None:
+        return _encode_body(raw_body)
+    if isinstance(raw_body, str):
         if not raw_body:
             return b""
-        if candidate_id is None:
-            return raw_body.encode("utf-8")
         try:
             parsed = json.loads(raw_body)
         except json.JSONDecodeError:
             return raw_body.encode("utf-8")
-    elif isinstance(raw_body, dict):
-        parsed = dict(raw_body)
-        if candidate_id is None:
-            return json.dumps(parsed).encode("utf-8")
+    elif isinstance(raw_body, (dict, list)):
+        parsed = raw_body
     else:
-        return json.dumps(raw_body).encode("utf-8")
+        return _encode_body(raw_body)
 
-    if isinstance(parsed, dict):
-        for key in ("orderId", "order_id", "id"):
-            if key in parsed and parsed[key] is not None and str(parsed[key]) == primary_id:
-                parsed[key] = _coerce_same_type(parsed[key], candidate_id)
-    return json.dumps(parsed).encode("utf-8")
+    rewritten = _rewrite_value(parsed, primary_id, candidate_id)
+    return json.dumps(rewritten).encode("utf-8")
 
 
 def query_order_row(db_path: str, order_id: str) -> dict[str, Any] | None:
@@ -249,24 +278,11 @@ class WriteReplayWorker:
             "Content-Type": headers.get("content-type", "application/json"),
         }
 
+        mapped_candidate_id: str | None = None
         if is_collection_post:
             primary_id = extract_response_order_id(resp.get("body", ""))
             candidate_url = f"{self.candidate_base_url}/api/v1/orders"
-            body_bytes = rewrite_request_body_ids(raw_body, "", None)
-            try:
-                cand_status, cand_body = self._replay_http(method, candidate_url, replay_headers, body_bytes)
-            except Exception as exc:
-                logger.error("Replay request failed req_id=%s url=%s: %s", req_id, candidate_url, exc)
-                cand_status, cand_body = 502, json.dumps({"error": str(exc)})
-
-            candidate_id = extract_response_order_id(cand_body)
-            id_mapping: dict[str, str] | None = None
-            if primary_id and candidate_id:
-                self._save_id_mapping(primary_id, candidate_id)
-                id_mapping = {"primary_id": primary_id, "candidate_id": candidate_id}
-
-            primary_db_row = query_order_row(self.primary_db_path, primary_id) if primary_id else None
-            shadow_db_row = query_order_row(self.shadow_db_path, candidate_id) if candidate_id else None
+            body_bytes = _encode_body(raw_body)
         else:
             primary_id = extract_order_id(uri)
             if not primary_id:
@@ -275,23 +291,29 @@ class WriteReplayWorker:
 
             mapped_candidate_id = self._id_map.get(primary_id)
             target_order_id = mapped_candidate_id or primary_id
-            id_mapping = (
-                {"primary_id": primary_id, "candidate_id": mapped_candidate_id}
-                if mapped_candidate_id
-                else None
-            )
-
             candidate_url = f"{self.candidate_base_url}/api/v1/orders/{target_order_id}"
             body_bytes = rewrite_request_body_ids(raw_body, primary_id, mapped_candidate_id)
 
-            try:
-                cand_status, cand_body = self._replay_http(method, candidate_url, replay_headers, body_bytes)
-            except Exception as exc:
-                logger.error("Replay request failed req_id=%s url=%s: %s", req_id, candidate_url, exc)
-                cand_status, cand_body = 502, json.dumps({"error": str(exc)})
+        try:
+            cand_status, cand_body = self._replay_http(method, candidate_url, replay_headers, body_bytes)
+        except Exception as exc:
+            logger.error("Replay request failed req_id=%s url=%s: %s", req_id, candidate_url, exc)
+            cand_status, cand_body = 502, json.dumps({"error": str(exc)})
 
-            primary_db_row = query_order_row(self.primary_db_path, primary_id)
-            shadow_db_row = query_order_row(self.shadow_db_path, target_order_id)
+        id_mapping: dict[str, str] | None = None
+        if is_collection_post:
+            candidate_id = extract_response_order_id(cand_body)
+            if primary_id and candidate_id:
+                self._save_id_mapping(primary_id, candidate_id)
+                id_mapping = {"primary_id": primary_id, "candidate_id": candidate_id}
+            shadow_target_id = candidate_id
+        else:
+            if mapped_candidate_id:
+                id_mapping = {"primary_id": primary_id, "candidate_id": mapped_candidate_id}
+            shadow_target_id = mapped_candidate_id or primary_id
+
+        primary_db_row = query_order_row(self.primary_db_path, primary_id) if primary_id else None
+        shadow_db_row = query_order_row(self.shadow_db_path, shadow_target_id) if shadow_target_id else None
 
         base_headers = {"x-request-id": req_id}
         primary_snapshot: dict[str, Any] = {

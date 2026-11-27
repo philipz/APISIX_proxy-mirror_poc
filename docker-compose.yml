@@ -100,10 +100,11 @@ services:
       CANDIDATE_BASE_URL: "http://mock-springboot:8080"
       PRIMARY_DB_PATH: "/data/primary/orders.db"
       SHADOW_DB_PATH: "/data/shadow/orders.db"
-      ID_MAPPING_DB_PATH: "/tmp/id_mapping.db"
+      ID_MAPPING_DB_PATH: "/data/worker/id_mapping.db"
     volumes:
       - primary_db_data:/data/primary:ro
       - shadow_db_data:/data/shadow:ro
+      - worker_state_data:/data/worker
     depends_on:
       kafka:
         condition: service_healthy
@@ -142,6 +143,7 @@ services:
 volumes:
   primary_db_data:
   shadow_db_data:
+  worker_state_data:
 
 networks:
   poc-net:
