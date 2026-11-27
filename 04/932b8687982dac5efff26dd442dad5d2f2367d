@@ -1,0 +1,18 @@
+README.md
+  h_1b119f25eaf333 3,5-11,19,22-31
+arch.md
+  h_1b119f25eaf333 18,23,25,29,31-37,39,85-86,106-108
+to-do.md
+  h_1b119f25eaf333 81-85
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "04932b8687982dac5efff26dd442dad5d2f2367d",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
