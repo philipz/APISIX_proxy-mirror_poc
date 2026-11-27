@@ -35,6 +35,7 @@ NOISE_FIELDS = {
     "created_at",
     "createdAt",
     "updatedAt",
+    "captured_at",
 }
 MAPPED_ID_FIELDS = {"orderId", "order_id", "id"}
 
@@ -187,6 +188,8 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
     if is_write:
         p_db = _strip_noise(primary_msg.get("db_row"))
         c_db = _strip_noise(candidate_msg.get("db_row"))
+        p_side_effects = _strip_noise(primary_msg.get("side_effects", []))
+        c_side_effects = _strip_noise(candidate_msg.get("side_effects", []))
         id_mapping = candidate_msg.get("id_mapping") or primary_msg.get("id_mapping")
         if isinstance(id_mapping, dict):
             mapped_p = id_mapping.get("primary_id")
@@ -194,8 +197,9 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
             if mapped_p and mapped_c and str(mapped_p) != str(mapped_c):
                 c_norm = _canonicalize_mapped_ids(c_norm, str(mapped_p), str(mapped_c))
                 c_db = _canonicalize_mapped_ids(c_db, str(mapped_p), str(mapped_c))
-        p_compare: Any = {"http": p_norm, "db": p_db}
-        c_compare: Any = {"http": c_norm, "db": c_db}
+                c_side_effects = _canonicalize_mapped_ids(c_side_effects, str(mapped_p), str(mapped_c))
+        p_compare: Any = {"http": p_norm, "db": p_db, "side_effects": p_side_effects}
+        c_compare: Any = {"http": c_norm, "db": c_db, "side_effects": c_side_effects}
     else:
         p_compare = p_norm
         c_compare = c_norm
