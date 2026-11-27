@@ -193,3 +193,17 @@ def test_diff_engine_uses_state_store_without_scattered_globals(tmp_path: Path, 
     assert stats["pending_count"] == 0
     assert stats["verdicts"]["EXACT_MATCH"] == 1
     assert stats["by_traffic_type"]["read"]["total_compared"] == 1
+
+
+def test_diff_engine_reads_kafka_group_id_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    diff_engine_dir = str(REPO_ROOT / "diff-engine")
+    if diff_engine_dir not in sys.path:
+        sys.path.insert(0, diff_engine_dir)
+
+    monkeypatch.setenv("STATE_STORE_BACKEND", "memory")
+    monkeypatch.setenv("KAFKA_GROUP_ID", "custom-diff-group")
+    app_module = _load_module("diff_engine_kafka_group_id_cfg", "diff-engine/app.py")
+    try:
+        assert app_module.KAFKA_GROUP_ID == "custom-diff-group"
+    finally:
+        sys.modules.pop("diff_engine_kafka_group_id_cfg", None)

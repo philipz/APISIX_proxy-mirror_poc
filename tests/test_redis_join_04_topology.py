@@ -7,20 +7,16 @@ and ADRs 0001 / 0002.
 
 from __future__ import annotations
 
-import importlib
 import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 
-import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMPOSE_PATH = REPO_ROOT / "docker-compose.yml"
 APISIX_CONF_PATH = REPO_ROOT / "conf" / "apisix.yaml"
-DIFF_ENGINE_DIR = REPO_ROOT / "diff-engine"
 
 DIFF_TOPICS = (
     "shadow-diff-primary",
@@ -64,11 +60,12 @@ def _normalize_env(raw_env: dict | list | None) -> dict[str, str]:
     return result
 
 
-def _diff_engine_services(services: dict) -> dict[str, dict]:
+def _services_by_prefix(services: dict, base: str) -> dict[str, dict]:
+    prefix = f"{base}-"
     return {
         name: cfg
         for name, cfg in services.items()
-        if name == "diff-engine" or name.startswith("diff-engine-")
+        if name == base or name.startswith(prefix)
     }
 
 
@@ -91,13 +88,14 @@ def test_redis_service_defined_with_healthcheck_and_diff_engine_dependencies() -
     assert "redis" in services, "docker-compose.yml must define a single-node redis service"
     redis_svc = services["redis"]
     assert redis_svc["image"] == "redis:7-alpine"
+    assert not redis_svc.get("ports"), "redis should stay internal to poc-net without host port mapping"
 
     hc = redis_svc.get("healthcheck")
     assert hc is not None, "redis service must define a healthcheck"
     hc_text = " ".join(hc["test"]) if isinstance(hc["test"], list) else str(hc["test"])
     assert "redis-cli" in hc_text and "ping" in hc_text
 
-    diff_services = _diff_engine_services(services)
+    diff_services = _services_by_prefix(services, "diff-engine")
     assert len(diff_services) >= 2, "at least 2 diff-engine services must be configured"
     for name, svc in diff_services.items():
         deps = svc.get("depends_on", {})
@@ -118,20 +116,29 @@ def test_kafka_init_creates_four_diff_topics_with_configurable_partitions_and_si
     env_default = _normalize_env(kafka_init_default.get("environment"))
     assert env_default.get("DIFF_TOPIC_PARTITIONS") == "4"
 
-    override_cfg = _render_compose_config({"DIFF_TOPIC_PARTITIONS": "8"})
+    override_cfg = _render_compose_config({"DIFF_TOPIC_PARTITIONS": "6"})
     kafka_init_override = override_cfg["services"]["kafka-init"]
     env_override = _normalize_env(kafka_init_override.get("environment"))
-    assert env_override.get("DIFF_TOPIC_PARTITIONS") == "8"
+    assert env_override.get("DIFF_TOPIC_PARTITIONS") == "6"
 
     cmd = kafka_init_default["command"]
     cmd_text = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
 
-    # All 4 diff topics must be created using the configurable partition variable (not hardcoded 1).
-    for topic in DIFF_TOPICS:
-        assert re.search(
-            rf"--topic\s+{re.escape(topic)}\s+--partitions\s+(?:\"|\')?\$+\{{?(?:DIFF_TOPIC_PARTITIONS(?::-4)?|PARTITIONS)\}}?(?:\"|\')?",
-            cmd_text,
-        ), f"Topic {topic} must use configurable DIFF_TOPIC_PARTITIONS in kafka-init"
+    # All 4 diff topics must be created via a loop using DIFF_TOPIC_PARTITIONS (not hardcoded 1).
+    loop_match = re.search(
+        r"for\s+(\w+)\s+in\s+([^;]+);\s*do\s+(.*?)\s*done",
+        cmd_text,
+        re.DOTALL,
+    )
+    assert loop_match is not None, "kafka-init should create the 4 diff topics in a shell loop"
+    loop_var, loop_topics_raw, loop_body = loop_match.groups()
+    assert set(loop_topics_raw.split()) == set(DIFF_TOPICS), (
+        "kafka-init loop must cover exactly the 4 diff topics"
+    )
+    assert re.search(
+        rf"--topic\s+(?:\"|\')?\$+\{{?{re.escape(loop_var)}\}}?(?:\"|\')?\s+--partitions\s+(?:\"|\')?\$+\{{?DIFF_TOPIC_PARTITIONS\}}?(?:\"|\')?",
+        loop_body,
+    ), "kafka-init loop must pass loop variable to --topic and DIFF_TOPIC_PARTITIONS to --partitions"
 
     # Write recording topic must remain strictly 1 partition for global FIFO ordering.
     assert re.search(
@@ -149,9 +156,7 @@ def test_adr_0001_kafka_version_and_adr_0002_loopback_shadow_preserved() -> None
     assert services["kafka-init"]["image"] == "apache/kafka:3.9.2"
 
     # write-replay-worker remains single replica
-    replay_services = [
-        name for name in services if name == "write-replay-worker" or name.startswith("write-replay-worker-")
-    ]
+    replay_services = list(_services_by_prefix(services, "write-replay-worker"))
     assert replay_services == ["write-replay-worker"]
     replay_svc = services["write-replay-worker"]
     replicas = replay_svc.get("deploy", {}).get("replicas", 1)
@@ -172,7 +177,7 @@ def test_adr_0001_kafka_version_and_adr_0002_loopback_shadow_preserved() -> None
 def test_multiple_diff_engine_replicas_share_group_and_redis_with_distinct_identities_and_ports() -> None:
     compose = _load_compose()
     services = compose["services"]
-    diff_services = _diff_engine_services(services)
+    diff_services = _services_by_prefix(services, "diff-engine")
 
     assert "diff-engine" in diff_services, "primary diff-engine service name must be preserved"
     assert len(diff_services) >= 2, "at least 2 diff-engine instances must be defined"
@@ -209,19 +214,3 @@ def test_multiple_diff_engine_replicas_share_group_and_redis_with_distinct_ident
     assert len(set(container_names)) == len(container_names), "each replica needs a unique container_name"
     assert len(set(exposed_ports)) == len(exposed_ports), "each replica needs a distinct host port"
     assert 18083 in exposed_ports, "port 18083 must be preserved for backward compatibility"
-
-
-def test_diff_engine_reads_kafka_group_id_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    if str(DIFF_ENGINE_DIR) not in sys.path:
-        sys.path.insert(0, str(DIFF_ENGINE_DIR))
-
-    monkeypatch.setenv("STATE_STORE_BACKEND", "memory")
-    monkeypatch.setenv("KAFKA_GROUP_ID", "custom-diff-group")
-    if "app" in sys.modules:
-        del sys.modules["app"]
-    app_module = importlib.import_module("app")
-    try:
-        assert app_module.KAFKA_GROUP_ID == "custom-diff-group"
-    finally:
-        monkeypatch.delenv("KAFKA_GROUP_ID", raising=False)
-        del sys.modules["app"]
