@@ -10,6 +10,7 @@ from typing import Literal
 import uuid
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
+import httpx
 from pydantic import BaseModel
 
 app = FastAPI(title="Mock Spring Boot (Candidate)")
@@ -35,8 +36,9 @@ CREATE TABLE IF NOT EXISTS id_seq (
 DEFAULT_START_ID = 50001
 
 _state = {
-    "mode": "match",  # match | noise | mismatch | slow | error
+    "mode": "match",  # match | noise | mismatch | slow | error | side_effect_mismatch
     "delay_ms": 5000,
+    "side_effect_mismatch": False,
     "read_requests": 0,
     "write_requests": 0,
     "replayed_write_requests": 0,
@@ -135,8 +137,9 @@ def _upsert_order(order_id: str, data: dict, method: str, mode: str) -> dict:
 
 
 class BehaviorConfig(BaseModel):
-    mode: Literal["match", "noise", "mismatch", "slow", "error"] = "match"
+    mode: Literal["match", "noise", "mismatch", "slow", "error", "side_effect_mismatch"] = "match"
     delay_ms: int = 5000
+    side_effect_mismatch: bool | None = None
 
 
 @app.post("/_mock/behavior")
@@ -144,7 +147,16 @@ async def set_behavior(cfg: BehaviorConfig) -> dict:
     """Dynamically configure Candidate response behavior for test scenarios."""
     _state["mode"] = cfg.mode
     _state["delay_ms"] = cfg.delay_ms
-    return {"status": "updated", "mode": _state["mode"], "delay_ms": _state["delay_ms"]}
+    if cfg.side_effect_mismatch is not None:
+        _state["side_effect_mismatch"] = cfg.side_effect_mismatch
+    else:
+        _state["side_effect_mismatch"] = cfg.mode == "side_effect_mismatch"
+    return {
+        "status": "updated",
+        "mode": _state["mode"],
+        "delay_ms": _state["delay_ms"],
+        "side_effect_mismatch": _state["side_effect_mismatch"],
+    }
 
 
 @app.get("/_mock/stats")
@@ -158,6 +170,7 @@ async def reset_stats() -> dict:
     """Reset counters and restore default match behavior."""
     _state["mode"] = "match"
     _state["delay_ms"] = 5000
+    _state["side_effect_mismatch"] = False
     _state["read_requests"] = 0
     _state["write_requests"] = 0
     _state["replayed_write_requests"] = 0
@@ -284,6 +297,64 @@ def _track_write_origin(request: Request) -> None:
         _state["write_requests"] += 1
 
 
+def _post_side_effect(url: str, headers: dict[str, str], json_body: dict) -> None:
+    try:
+        httpx.post(url, headers=headers, json=json_body, timeout=1.5)
+    except Exception:
+        pass
+
+
+def _emit_candidate_side_effect(
+    request: Request,
+    method: str,
+    order_id: str,
+    persisted: dict | None = None,
+) -> None:
+    adapter = os.getenv("SIDE_EFFECT_ADAPTER", "mock").lower()
+    req_id = request.headers.get("x-request-id", "")
+    if not req_id:
+        return
+
+    if adapter == "mock":
+        mock_base = os.getenv("SIDE_EFFECT_MOCK_URL", "").rstrip("/")
+        if not mock_base:
+            return
+        target_url = f"{mock_base}/_side-effects/capture/candidate"
+    else:
+        real_url = os.getenv("REAL_EXTERNAL_URL", "").rstrip("/")
+        if not real_url:
+            return
+        target_url = real_url
+
+    if method == "DELETE":
+        payload = {"event": "ORDER_CANCELLED", "orderId": order_id}
+        effect_type = "mq_publish"
+    else:
+        data = persisted or {}
+        payload = {
+            "orderId": order_id,
+            "customerName": data.get("customerName"),
+            "amount": data.get("amount"),
+            "total": data.get("total"),
+            "status": data.get("status"),
+            "channel": "PAYMENT_GATEWAY",
+        }
+        effect_type = "payment_charge"
+
+    if _state["mode"] == "side_effect_mismatch" or _state.get("side_effect_mismatch"):
+        if effect_type == "mq_publish":
+            payload["event"] = "ORDER_MISMATCHED"
+        else:
+            payload["amount"] = int(payload.get("amount") or 0) + 100
+            payload["channel"] = "SHADOW_MISMATCH_PG"
+
+    _post_side_effect(
+        target_url,
+        {"X-Request-Id": req_id},
+        {"effect_type": effect_type, "payload": payload},
+    )
+
+
 @app.post("/api/v1/orders")
 async def create_order(request: Request) -> JSONResponse:
     """Create a new order in Shadow DB with auto-incremented Candidate ID."""
@@ -296,6 +367,7 @@ async def create_order(request: Request) -> JSONResponse:
     data = _parse_json_dict(body)
     order_id = _next_order_id(_db_path())
     persisted = _upsert_order(order_id, data, "POST", _state["mode"])
+    _emit_candidate_side_effect(request, "POST", order_id, persisted)
     return JSONResponse(
         content={
             "ok": True,
@@ -323,6 +395,7 @@ async def write_order(order_id: str, request: Request) -> JSONResponse:
         with sqlite3.connect(db_path) as conn:
             conn.execute("DELETE FROM orders WHERE order_id = ?", (order_id,))
             conn.commit()
+        _emit_candidate_side_effect(request, "DELETE", order_id)
         return JSONResponse(
             content={
                 "ok": True,
@@ -340,6 +413,7 @@ async def write_order(order_id: str, request: Request) -> JSONResponse:
         request.method,
         _state["mode"],
     )
+    _emit_candidate_side_effect(request, request.method, order_id, persisted)
     return JSONResponse(
         content={
             "ok": True,
