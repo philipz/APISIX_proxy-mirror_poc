@@ -60,6 +60,14 @@ def wait_for_verdict(req_id: str, timeout_sec: float = 15.0) -> dict:
     raise AssertionError(f"Timed out waiting for diff verdict for request_id={req_id}")
 
 
+def _query_container_sqlite(container: str, py_code: str) -> str:
+    """Run an inline python sqlite3 query inside a container and return stdout."""
+    return subprocess.check_output(
+        ["docker", "exec", container, "python", "-c", py_code],
+        text=True,
+    ).strip()
+
+
 def query_shadow_db_in_container(order_id: str) -> dict | None:
     """Query Candidate Shadow DB inside container to verify state at each lifecycle step."""
     py_code = (
@@ -70,11 +78,7 @@ def query_shadow_db_in_container(order_id: str) -> dict | None:
         "print(json.dumps(None if row is None else {"
         "'order_id': row[0], 'customer_name': row[1], 'amount': row[2], 'tax': row[3], 'total': row[4], 'status': row[5]}))"
     )
-    out = subprocess.check_output(
-        ["docker", "exec", SHADOW_CONTAINER, "python", "-c", py_code],
-        text=True,
-    ).strip()
-    return json.loads(out)
+    return json.loads(_query_container_sqlite(SHADOW_CONTAINER, py_code))
 
 
 def query_mapped_candidate_id(primary_id: str) -> str:
@@ -86,10 +90,7 @@ def query_mapped_candidate_id(primary_id: str) -> str:
         f"({primary_id!r},)).fetchone(); "
         "print('' if row is None else row[0])"
     )
-    out = subprocess.check_output(
-        ["docker", "exec", "poc-write-replay-worker", "python", "-c", py_code],
-        text=True,
-    ).strip()
+    out = _query_container_sqlite("poc-write-replay-worker", py_code)
     assert out, f"No candidate_id mapping found for primary_id={primary_id}"
     return out
 
@@ -188,6 +189,26 @@ def _run_positive_cases() -> tuple[int, int]:
     return read_count, write_count
 
 
+def _assert_negative_write_case(
+    mode: str,
+    body: dict,
+    expected_diff_keys: tuple[str, ...],
+    forbidden_diff_keys: tuple[str, ...] = (),
+) -> None:
+    """Inject a candidate mismatch mode, send a POST order, and assert diff sections."""
+    _set_behavior(mode)
+    status, headers, _ = http_json(f"{APISIX_BASE}/legacy/api/orders", method="POST", body=body)
+    assert status == 200
+    verdict = wait_for_verdict(headers["x-request-id"])
+    assert verdict["traffic_type"] == "write"
+    assert verdict["verdict"] == "BUSINESS_MISMATCH", verdict
+    diff_str = json.dumps(verdict.get("diff") or {})
+    for key in expected_diff_keys:
+        assert key in diff_str, verdict
+    for key in forbidden_diff_keys:
+        assert key not in diff_str, verdict
+
+
 def _run_negative_cases() -> tuple[int, int]:
     print("\n[3] Running negative cases: HTTP mismatch, DB state mismatch, and Side-Effect mismatch...")
     neg_read = 0
@@ -202,50 +223,29 @@ def _run_negative_cases() -> tuple[int, int]:
     assert v_read_mismatch["verdict"] == "BUSINESS_MISMATCH", v_read_mismatch
     neg_read += 1
 
-    status, headers, _ = http_json(
-        f"{APISIX_BASE}/legacy/api/orders",
-        method="POST",
+    _assert_negative_write_case(
+        mode="mismatch",
         body={"customerName": "Neg-HTTP", "amount": 1000, "tax": 50, "total": 1050, "status": "CREATED"},
+        expected_diff_keys=("root['http']",),
     )
-    assert status == 200
-    v_http_mismatch = wait_for_verdict(headers["x-request-id"])
-    assert v_http_mismatch["traffic_type"] == "write"
-    assert v_http_mismatch["verdict"] == "BUSINESS_MISMATCH", v_http_mismatch
-    assert "root['http']" in json.dumps(v_http_mismatch.get("diff") or {}), v_http_mismatch
     neg_write += 1
 
     # 2. DB state mismatch only
-    _set_behavior("db_mismatch")
-    status, headers, _ = http_json(
-        f"{APISIX_BASE}/legacy/api/orders",
-        method="POST",
+    _assert_negative_write_case(
+        mode="db_mismatch",
         body={"customerName": "Neg-DB", "amount": 2000, "tax": 100, "total": 2100, "status": "CREATED"},
+        expected_diff_keys=("root['db']",),
+        forbidden_diff_keys=("root['http']", "root['side_effects']"),
     )
-    assert status == 200
-    v_db_mismatch = wait_for_verdict(headers["x-request-id"])
-    assert v_db_mismatch["traffic_type"] == "write"
-    assert v_db_mismatch["verdict"] == "BUSINESS_MISMATCH", v_db_mismatch
-    db_diff_str = json.dumps(v_db_mismatch.get("diff") or {})
-    assert "root['db']" in db_diff_str, v_db_mismatch
-    assert "root['http']" not in db_diff_str, v_db_mismatch
-    assert "root['side_effects']" not in db_diff_str, v_db_mismatch
     neg_write += 1
 
     # 3. Side-effect mismatch only
-    _set_behavior("side_effect_mismatch")
-    status, headers, _ = http_json(
-        f"{APISIX_BASE}/legacy/api/orders",
-        method="POST",
+    _assert_negative_write_case(
+        mode="side_effect_mismatch",
         body={"customerName": "Neg-SE", "amount": 2500, "tax": 125, "total": 2625, "status": "CREATED"},
+        expected_diff_keys=("root['side_effects']",),
+        forbidden_diff_keys=("root['http']", "root['db']"),
     )
-    assert status == 200
-    v_se_mismatch = wait_for_verdict(headers["x-request-id"])
-    assert v_se_mismatch["traffic_type"] == "write"
-    assert v_se_mismatch["verdict"] == "BUSINESS_MISMATCH", v_se_mismatch
-    se_diff_str = json.dumps(v_se_mismatch.get("diff") or {})
-    assert "root['side_effects']" in se_diff_str, v_se_mismatch
-    assert "root['http']" not in se_diff_str, v_se_mismatch
-    assert "root['db']" not in se_diff_str, v_se_mismatch
     neg_write += 1
 
     _set_behavior("match")

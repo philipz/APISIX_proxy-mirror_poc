@@ -418,3 +418,35 @@ def test_e2e_regression_script_runs_baseline_positive_negative_and_verifies_stat
     assert any(c[0] == "RESET_DB" for c in calls)
     assert any(c[1].endswith("/_mock/behavior") and c[2] == {"mode": "db_mismatch"} for c in calls)
     assert any(c[1].endswith("/_mock/behavior") and c[2] == {"mode": "side_effect_mismatch"} for c in calls)
+
+
+def test_flush_expired_pending_preserves_write_traffic_type_without_event_type(tmp_path: Path, monkeypatch) -> None:
+    report_path = tmp_path / "diff-results.jsonl"
+    monkeypatch.setenv("REPORT_PATH", str(report_path))
+    monkeypatch.setenv("JOIN_TTL_SECONDS", "0")
+    diff_mod = _load_module("diff_engine_t05_timeout_write", "diff-engine/app.py")
+    client = TestClient(diff_mod.app)
+
+    assert client.post("/reset").status_code == 200
+
+    # Send a write-topic message WITHOUT event_type so classification relies on entry["traffic_type"]
+    raw_msg = json.dumps(
+        {
+            "role": "primary",
+            "request": {"uri": "/legacy/api/orders", "headers": {"x-request-id": "w-timeout-no-event-type"}},
+            "response": {"status": 200, "body": json.dumps({"orderId": "10099"})},
+            "latency": 10.0,
+        }
+    ).encode("utf-8")
+    diff_mod._handle_kafka_message("shadow-diff-write-primary", raw_msg)
+    diff_mod._flush_expired_pending()
+
+    stats = client.get("/stats").json()
+    assert stats["pending_count"] == 0
+    assert stats["by_traffic_type"]["write"]["verdicts"]["SHADOW_MISSING_OR_TIMEOUT"] == 1
+    assert stats["by_traffic_type"]["read"]["verdicts"]["SHADOW_MISSING_OR_TIMEOUT"] == 0
+
+    results = client.get("/results?traffic_type=write&verdict=SHADOW_MISSING_OR_TIMEOUT").json()
+    assert results["count"] == 1
+    assert results["results"][0]["request_id"] == "w-timeout-no-event-type"
+    assert results["results"][0]["traffic_type"] == "write"
