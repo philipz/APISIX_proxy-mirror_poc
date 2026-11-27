@@ -1,0 +1,16 @@
+README.md
+  h_1b119f25eaf333 15-16
+docs/verification-guide.md
+  h_1b119f25eaf333 1-290
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b98749021e2da1ea44a5980ebf3004652d5304a0",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
