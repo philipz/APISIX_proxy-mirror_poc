@@ -108,4 +108,84 @@ sequenceDiagram
 | **1. 低比例影子驗證** | 維持 `legacy-jsp-upstream` 為唯一對外上游，設定 `proxy-mirror.sample_ratio: 0.1 ~ 0.2` 抽樣比對。 | 確認 `mock-springboot` / 新系統無異常錯誤與連線池瓶頸。 |
 | **2. 全量影子比對** | 將 `sample_ratio` 調升至 `1`，涵蓋所有核心唯讀查詢端點（含 JSON 與 JSP HTML）。 | `X-Request-Id` 配對率 >= 99.5%、`BUSINESS_MISMATCH` 為 0（或已修正完畢）。 |
 | **3. 唯讀金絲雀切流** | 在主查詢路由引入 `traffic-split` 外掛，逐步將真實 GET 流量（5% → 25% → 50% → 100%）切往 `springboot-upstream`。 | 觀察新系統 P99 延遲、錯誤率正常；異常時可於秒級將權重切回 `legacy-jsp-upstream`。 |
-| **4. 寫入切換與全量退場** | 確認資料庫與異動邏輯一致後，將 `order-write-primary-only` 等寫入路由的 `upstream_id` 切換為 `springboot-upstream`，並移除 `proxy-mirror` 與 `/_shadow/*` 路由。 | 舊系統進入唯讀封存或正式下線。 |
+| **4. 寫入灰階切換與全量退場** | 於 `order-write-primary-only` 套用 `traffic-split`（[conf/apisix-stage4-canary.yaml](conf/apisix-stage4-canary.yaml)），先以 `X-Canary-Write: always` 驗證，再逐步放量（5% → 25% → 50% → 100%）切往 `springboot-upstream`，同時維持 **Candidate** DB → **Primary** DB 反向 CDC 護欄；確認穩定後移除 `proxy-mirror` 與 `/_shadow/*` 路由。 | Read/Write **Diff Verdict** 皆為零 `BUSINESS_MISMATCH`、反向 CDC 零資料遺失且回滾演練通過後，**Primary** 進入唯讀封存或正式下線。 |
+
+---
+
+## 5. Stage 4 灰階切寫（`traffic-split`）與反向 CDC 回滾護欄
+
+在完成 Read **Shadow Request** 比對與 Write 錄製重播三維度比對（HTTP + DB State + Side-Effect）且確認所有 **Diff Verdict** 均無 `BUSINESS_MISMATCH` 後，即可進入 Stage 4 真實寫入流量切換。本階段嚴禁開啟 `proxy-mirror` 雙寫，改採 **APISIX `traffic-split` 灰階切寫 + 反向 CDC 同步護欄**，確保觀察期內發生任何異常都能在秒級將寫入權重切回 **Primary** 且零資料遺失。
+
+### 5.1 Stage 4 切寫與反向同步拓樸（Topology）
+
+```mermaid
+flowchart LR
+    Client["用戶端 / 測試流量"] -->|"POST / PUT / DELETE<br/>/legacy/api/orders*"| APISIX
+
+    subgraph APISIX["Apache APISIX Standalone (conf/apisix-stage4-canary.yaml)"]
+        W["order-write-primary-only<br/>request-id → proxy-rewrite → traffic-split → kafka-logger<br/>(嚴禁掛載 proxy-mirror)"]
+    end
+
+    W -->|"預設權重 (90% → 0%)<br/>或秒級回滾 (100%)"| P["mock-legacy-jsp (Primary)"]
+    W -->|"X-Canary-Write: always<br/>或灰階權重 (5% → 100%)"| C["mock-springboot (Candidate)"]
+
+    P --> PDB[("Primary DB<br/>id_seq: 10001+")]
+    C --> CDB[("Candidate DB<br/>id_seq: 50001+")]
+
+    CDB -.->|"反向 CDC / Reverse Sync Guardrail<br/>POST / PUT / DELETE 同步回寫"| PDB
+```
+
+### 5.2 切流、觀察與秒級回滾時序（Sequence）
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Ops as 維運 / 發布工程師
+    participant APISIX as APISIX (traffic-split)
+    participant C as Candidate (mock-springboot)
+    participant CDB as Candidate DB
+    participant Sync as Reverse CDC Guardrail
+    participant PDB as Primary DB
+    participant P as Primary (mock-legacy-jsp)
+
+    Ops->>Sync: 1. 正向 CDC 追平後開啟 Candidate DB → Primary DB 反向同步
+    Ops->>APISIX: 2. 套用 conf/apisix-stage4-canary.yaml (Header 測試 + 低比例權重)
+    APISIX->>C: 3. 灰階寫入請求 (POST / PUT / DELETE)
+    C->>CDB: 4. 寫入 Candidate DB (使用獨立號段 50001+，避免主鍵衝突)
+    CDB-->>Sync: 5. 偵測新增 / 更新 / 刪除變更
+    Sync->>PDB: 6. 反向同步回寫至 Primary DB (零主鍵衝突、零資料遺失)
+    alt 觀察期內發生異常（觸發秒級回滾）
+        Ops->>APISIX: 7. 執行 canary_traffic_split.py --rollback (100% 權重切回 Primary)
+        APISIX->>P: 8. 後續 GET / POST / PUT / DELETE 立即切回 Primary
+        P->>PDB: 9. 正常讀取／更新先前於 Candidate 建立且已反向同步之訂單
+    else 觀察期指標全數達標
+        Ops->>APISIX: 10. 逐步調升 Candidate 權重 (5% → 25% → 50% → 100%)
+    end
+```
+
+### 5.3 操作步驟與工具
+
+1. **前置追平與號段隔離**：
+   - 切流前以基準快照或正向 CDC 將 **Candidate** DB 與 **Primary** DB 追平。
+   - **Primary** 與 **Candidate** 採用互不重疊的自增主鍵號段（PoC 中 **Primary** 為 `10001+`、**Candidate** 為 `50001+`；生產環境採奇偶步長、獨立號段或 UUID / Snowflake），從源頭杜絕反向同步時的主鍵衝突。
+2. **開啟反向同步護欄**：
+   - 透過 [scripts/reverse_sync_guardrail.py](scripts/reverse_sync_guardrail.py)（生產環境對應雙向防迴圈 CDC，例如 Debezium + 來源標記過濾）持續將 **Candidate** DB 的 `POST` / `PUT` / `DELETE` 變更回寫至 **Primary** DB，且不覆蓋僅由 **Primary** 產生的資料列。
+3. **套用 `traffic-split` 灰階切流組態**：
+   - 預設階段（Stage 1～3）維持 [conf/apisix.yaml](conf/apisix.yaml) 不變；進入 Stage 4 時使用 [conf/apisix-stage4-canary.yaml](conf/apisix-stage4-canary.yaml) 或以 [scripts/canary_traffic_split.py](scripts/canary_traffic_split.py) 動態調整比例：
+     - 條件導流：`X-Canary-Write: always` 導向 `springboot-upstream`（**Candidate**）供內部驗證。
+     - 權重放量：`python3 scripts/canary_traffic_split.py --candidate-weight 10`（逐步調整 `5 → 25 → 50 → 100`）。
+   - **Candidate** 服務於 Stage 4 同時相容 `/legacy/api/orders*` 與 `/api/v1/orders*` 路徑，確保 APISIX `traffic-split` 直接切往 `springboot-upstream` 時無需額外改寫主路由 URI。
+4. **秒級無損回滾**：
+   - 異常發生時執行 `python3 scripts/canary_traffic_split.py --rollback`，將 `traffic-split` 權重瞬間調為 **Candidate** `0` / **Primary** `100` 並停用測試 Header 導流規則。
+   - 由於觀察期間 **Candidate** 寫入皆已透過反向同步寫回 **Primary** DB，切回後 **Primary** 可立即讀取、修改該筆訂單並繼續建立新訂單，維持零資料遺失。
+   - 可透過 [scripts/verify_canary_cutover_rollback.py](scripts/verify_canary_cutover_rollback.py) 執行端到端灰階切流、反向同步與秒級回滾回歸驗證。
+
+### 5.4 Stage 4 切換與放量 Go / No-Go 準則
+
+| 檢核面向 | 指標 / 條件 | Go 準則（必須全數滿足） | No-Go / 立即回滾條件 |
+| :--- | :--- | :--- | :--- |
+| **Read 影子比對** | Read **Shadow Request** 之 **Diff Verdict**（`/stats` `by_traffic_type.read`） | `BUSINESS_MISMATCH == 0`，且 `X-Request-Id` 配對率 >= 99.5% | 出現任何未解釋之 `BUSINESS_MISMATCH` 或配對率低於 99.5% |
+| **Write 三維度比對** | Write 重播 HTTP + DB State + Side-Effect **Diff Verdict**（`/stats` `by_traffic_type.write`） | `BUSINESS_MISMATCH == 0`，且真實外部端點呼叫數 `real_external_calls == 0` | 任一維度（HTTP / DB / Side-Effect）出現 `BUSINESS_MISMATCH` |
+| **反向 CDC 護欄健康度** | **Candidate** DB → **Primary** DB 同步延遲與衝突數 | 同步延遲 < 1 秒、`id_collisions == 0`、抽樣資料列 100% 一致 | 反向同步中斷、延遲持續攀升或發生主鍵衝突 |
+| **服務穩定性** | **Candidate** Write 5xx 錯誤率與 P99 延遲 | 5xx 錯誤率 < 0.1%，P99 延遲不劣於 **Primary** 基準值 20% | 5xx 突增、逾時或 P99 顯著劣化 |
+| **回滾演練驗證** | 秒級回滾至 100% **Primary** 後之讀寫連續性 | `verify_canary_cutover_rollback.py` 驗證通過，回滾後於 **Primary** 讀寫零資料遺失 | 回滾後資料遺失或 **Primary** 寫入異常 |
