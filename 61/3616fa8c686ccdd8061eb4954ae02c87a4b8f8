@@ -1,0 +1,26 @@
+arch.md
+  h_1b119f25eaf333 126,129,171-173,175,177
+conf/apisix-stage4-canary.yaml
+  h_1b119f25eaf333 4,52,76-77,79
+docker-compose.yml
+  h_1b119f25eaf333 11
+scripts/canary_traffic_split.py
+  h_1b119f25eaf333 6,17,22-32,37-59,61-67,70-81,83,92,97-98,101,107-111,124,130,152-158,162,249,274-276,279-288
+scripts/reverse_sync_guardrail.py
+  h_1b119f25eaf333 5,10,28-87,100-110,113-118,126-129,131,135-140,143-150,157,159,165,169-170,173,199,205-210,218,239-245,249-250,254-255,272,276-297,300-321
+scripts/verify_canary_cutover_rollback.py
+  h_1b119f25eaf333 11,21,23,34,36-38,63-150,173-174,178-183,186-187,193,290-292,340,369-379,386-390
+tests/test_ticket_06_canary_cutover_rollback.py
+  h_1b119f25eaf333 3,6,15,17-29,37-39,50,63,67-70,75,80-93,96,123-128,134,174-175,207,237-452,490-491,496
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "613616fa8c686ccdd8061eb4954ae02c87a4b8f8",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
