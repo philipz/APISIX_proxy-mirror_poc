@@ -1,9 +1,15 @@
-"""State store abstraction and in-memory backend for the Diff Engine."""
+"""State store abstraction with in-memory and Redis backends for the Diff Engine."""
 
 from abc import ABC, abstractmethod
+import json
+import math
 import os
 import threading
 from typing import Any
+
+import redis
+from redis.cluster import ClusterNode, RedisCluster
+from redis.sentinel import Sentinel
 
 TRAFFIC_TYPE_READ = "read"
 TRAFFIC_TYPE_WRITE = "write"
@@ -22,6 +28,46 @@ VERDICTS = (
 MISMATCH_VERDICTS = (VERDICT_BUSINESS_MISMATCH, VERDICT_SHADOW_MISSING)
 
 DEFAULT_MAX_RESULTS = 2000
+DEFAULT_TTL_BUFFER_SECONDS = 30
+
+KEY_PENDING_PREFIX = "diff:pending:"
+KEY_PENDING_TYPE_PREFIX = "diff:pending_type:"
+KEY_PENDING_TYPE_READ = f"{KEY_PENDING_TYPE_PREFIX}{TRAFFIC_TYPE_READ}"
+KEY_PENDING_TYPE_WRITE = f"{KEY_PENDING_TYPE_PREFIX}{TRAFFIC_TYPE_WRITE}"
+KEY_DEADLINES = "diff:deadlines"
+KEY_STATS = "diff:stats"
+KEY_RESULTS = "diff:results"
+KEY_MISMATCHES = "diff:mismatches"
+
+# Single-key Lua script (KEYS[1] = diff:pending:{request_id}) so it is Redis Cluster hash-slot safe.
+UPSERT_AND_PAIR_LUA = """
+local key = KEYS[1]
+local role = ARGV[1]
+local opposite_role = ARGV[2]
+local traffic_type = ARGV[3]
+local payload = ARGV[4]
+local now = ARGV[5]
+local expire_seconds = tonumber(ARGV[6])
+
+local opposite_payload = redis.call('HGET', key, opposite_role)
+if opposite_payload then
+    redis.call('DEL', key)
+    return opposite_payload
+end
+
+redis.call('HSET', key, role, payload)
+local existing_type = redis.call('HGET', key, 'traffic_type')
+if (not existing_type) or (traffic_type == 'write') then
+    redis.call('HSET', key, 'traffic_type', traffic_type)
+end
+if redis.call('HEXISTS', key, 'first_seen') == 0 then
+    redis.call('HSET', key, 'first_seen', now)
+end
+if expire_seconds and expire_seconds > 0 then
+    redis.call('EXPIRE', key, expire_seconds)
+end
+return nil
+""".strip()
 
 
 def empty_verdict_counts() -> dict[str, int]:
@@ -269,10 +315,288 @@ class InMemoryStateStore(DiffStateStore):
             self._stats = self._initial_stats()
 
 
+def _parse_host_port_list(raw: str, env_var: str) -> list[tuple[str, int]]:
+    """Parse a comma-separated list of host:port entries."""
+    nodes: list[tuple[str, int]] = []
+    for item in raw.split(","):
+        entry = item.strip()
+        if not entry:
+            continue
+        if ":" not in entry:
+            raise ValueError(f"Invalid {env_var} entry {entry!r}; expected 'host:port'")
+        host, port_str = entry.rsplit(":", 1)
+        host = host.strip()
+        if not host:
+            raise ValueError(f"Invalid {env_var} entry {entry!r}; host is empty")
+        try:
+            port = int(port_str.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid port in {env_var} entry {entry!r}") from exc
+        nodes.append((host, port))
+    if not nodes:
+        raise ValueError(f"{env_var} must specify at least one 'host:port' node")
+    return nodes
+
+
+def create_redis_client_from_env() -> Any:
+    """Create a Redis client configured via environment variables.
+
+    Supports:
+    - REDIS_MODE=standalone (default): uses REDIS_URL (default redis://localhost:6379/0)
+    - REDIS_MODE=cluster: uses REDIS_CLUSTER_NODES (comma-separated host:port)
+    - REDIS_MODE=sentinel: uses REDIS_SENTINEL_NODES and REDIS_SENTINEL_MASTER
+    """
+    mode = os.getenv("REDIS_MODE", "standalone").strip().lower()
+    password = os.getenv("REDIS_PASSWORD") or None
+    db = int(os.getenv("REDIS_DB", "0"))
+
+    if mode == "standalone":
+        url = os.getenv("REDIS_URL", "redis://localhost:6379/0").strip()
+        kwargs: dict[str, Any] = {"decode_responses": True}
+        if password is not None:
+            kwargs["password"] = password
+        return redis.Redis.from_url(url, **kwargs)
+
+    if mode == "cluster":
+        raw_nodes = os.getenv("REDIS_CLUSTER_NODES", "")
+        parsed = _parse_host_port_list(raw_nodes, "REDIS_CLUSTER_NODES")
+        startup_nodes = [ClusterNode(host, port) for host, port in parsed]
+        kwargs = {
+            "startup_nodes": startup_nodes,
+            "decode_responses": True,
+        }
+        if password is not None:
+            kwargs["password"] = password
+        return RedisCluster(**kwargs)
+
+    if mode == "sentinel":
+        raw_nodes = os.getenv("REDIS_SENTINEL_NODES", "")
+        sentinels = _parse_host_port_list(raw_nodes, "REDIS_SENTINEL_NODES")
+        master_name = os.getenv("REDIS_SENTINEL_MASTER", "mymaster").strip()
+        sentinel_kwargs: dict[str, Any] = {}
+        master_kwargs: dict[str, Any] = {
+            "db": db,
+            "decode_responses": True,
+        }
+        if password is not None:
+            sentinel_kwargs["password"] = password
+            master_kwargs["password"] = password
+        sentinel = Sentinel(sentinels, **sentinel_kwargs)
+        return sentinel.master_for(master_name, **master_kwargs)
+
+    raise ValueError(
+        f"Unsupported REDIS_MODE: {mode!r} (supported: 'standalone', 'cluster', 'sentinel')"
+    )
+
+
+class RedisStateStore(DiffStateStore):
+    """Redis-backed state store for multi-instance atomic pairing and cluster-consistent stats."""
+
+    def __init__(
+        self,
+        client: Any | None = None,
+        *,
+        max_results: int = DEFAULT_MAX_RESULTS,
+        ttl_buffer_seconds: int = DEFAULT_TTL_BUFFER_SECONDS,
+    ) -> None:
+        self._client = client if client is not None else create_redis_client_from_env()
+        self._max_results = max_results
+        self._ttl_buffer_seconds = ttl_buffer_seconds
+        self._upsert_and_pair_script = self._client.register_script(UPSERT_AND_PAIR_LUA)
+
+    @staticmethod
+    def _pending_key(req_id: str) -> str:
+        return f"{KEY_PENDING_PREFIX}{req_id}"
+
+    @staticmethod
+    def _pending_type_key(traffic_type: str) -> str:
+        return f"{KEY_PENDING_TYPE_PREFIX}{traffic_type}"
+
+    @staticmethod
+    def _counter_field(role: str, traffic_type: str) -> str:
+        if traffic_type == TRAFFIC_TYPE_WRITE:
+            return "total_write_primary" if role == "primary" else "total_write_candidate"
+        return "total_primary" if role == "primary" else "total_candidate"
+
+    @staticmethod
+    def _decode_json_item(raw: Any) -> dict[str, Any]:
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        return json.loads(raw)
+
+    def upsert_and_pair(
+        self,
+        req_id: str,
+        role: str,
+        traffic_type: str,
+        payload: dict[str, Any],
+        now: float,
+        ttl_seconds: float,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        if role not in ("primary", "candidate"):
+            raise ValueError(f"Unsupported role: {role!r}")
+        normalized_type = _normalize_traffic_type(traffic_type)
+        opposite_role = "candidate" if role == "primary" else "primary"
+        expire_seconds = max(1, int(math.ceil(ttl_seconds)) + self._ttl_buffer_seconds)
+        payload_json = json.dumps(payload, ensure_ascii=False)
+
+        # Update cluster-safe independent keys before the single-key atomic Lua script
+        # so that SREM on pairing always runs after both sides' SADD.
+        self._client.hincrby(KEY_STATS, self._counter_field(role, normalized_type), 1)
+        self._client.sadd(self._pending_type_key(normalized_type), req_id)
+
+        opposite_raw = self._upsert_and_pair_script(
+            keys=[self._pending_key(req_id)],
+            args=[
+                role,
+                opposite_role,
+                normalized_type,
+                payload_json,
+                str(now),
+                str(expire_seconds),
+            ],
+        )
+
+        if opposite_raw is None:
+            return None
+
+        self._client.srem(KEY_PENDING_TYPE_READ, req_id)
+        self._client.srem(KEY_PENDING_TYPE_WRITE, req_id)
+        opposite_payload = self._decode_json_item(opposite_raw)
+        if role == "primary":
+            return payload, opposite_payload
+        return opposite_payload, payload
+
+    def claim_expired(
+        self,
+        now: float,
+        ttl_seconds: float,
+        batch_size: int = 100,
+    ) -> list[dict[str, Any]]:
+        # Ticket 03 implements diff:deadlines + claim_expired Lua script.
+        del now, ttl_seconds, batch_size
+        return []
+
+    def record_result(self, result: dict[str, Any]) -> None:
+        verdict = result["verdict"]
+        traffic_type = _normalize_traffic_type(result.get("traffic_type"))
+        payload_json = json.dumps(result, ensure_ascii=False)
+
+        self._client.hincrby(KEY_STATS, f"verdict:{traffic_type}:{verdict}", 1)
+        self._client.rpush(KEY_RESULTS, payload_json)
+        if self._max_results > 0:
+            self._client.ltrim(KEY_RESULTS, -self._max_results, -1)
+
+        if verdict in MISMATCH_VERDICTS:
+            self._client.rpush(KEY_MISMATCHES, payload_json)
+            if self._max_results > 0:
+                self._client.ltrim(KEY_MISMATCHES, -self._max_results, -1)
+
+    def _read_stats_snapshot(self) -> tuple[dict[str, int], dict[str, dict[str, Any]], int]:
+        raw_stats = self._client.hgetall(KEY_STATS)
+        stats_int: dict[str, int] = {}
+        for k, v in raw_stats.items():
+            key_str = k.decode("utf-8") if isinstance(k, bytes) else str(k)
+            val_str = v.decode("utf-8") if isinstance(v, bytes) else str(v)
+            stats_int[key_str] = int(val_str)
+
+        pending_by_type = {
+            TRAFFIC_TYPE_READ: int(self._client.scard(KEY_PENDING_TYPE_READ)),
+            TRAFFIC_TYPE_WRITE: int(self._client.scard(KEY_PENDING_TYPE_WRITE)),
+        }
+
+        by_traffic_type: dict[str, dict[str, Any]] = {}
+        for ttype, p_key, c_key in (
+            (TRAFFIC_TYPE_READ, "total_primary", "total_candidate"),
+            (TRAFFIC_TYPE_WRITE, "total_write_primary", "total_write_candidate"),
+        ):
+            verdicts = {
+                verdict: stats_int.get(f"verdict:{ttype}:{verdict}", 0)
+                for verdict in VERDICTS
+            }
+            by_traffic_type[ttype] = {
+                "total_primary": stats_int.get(p_key, 0),
+                "total_candidate": stats_int.get(c_key, 0),
+                "total_compared": sum(verdicts.values()),
+                "pending_count": pending_by_type[ttype],
+                "verdicts": verdicts,
+            }
+
+        total_pending = pending_by_type[TRAFFIC_TYPE_READ] + pending_by_type[TRAFFIC_TYPE_WRITE]
+        return stats_int, by_traffic_type, total_pending
+
+    def get_stats(self) -> dict[str, Any]:
+        stats_int, by_traffic_type, total_pending = self._read_stats_snapshot()
+        combined_verdicts = {
+            verdict: (
+                by_traffic_type[TRAFFIC_TYPE_READ]["verdicts"][verdict]
+                + by_traffic_type[TRAFFIC_TYPE_WRITE]["verdicts"][verdict]
+            )
+            for verdict in VERDICTS
+        }
+        return {
+            "total_primary": stats_int.get("total_primary", 0),
+            "total_candidate": stats_int.get("total_candidate", 0),
+            "total_write_primary": stats_int.get("total_write_primary", 0),
+            "total_write_candidate": stats_int.get("total_write_candidate", 0),
+            "pending_count": total_pending,
+            "verdicts": combined_verdicts,
+            "by_traffic_type": by_traffic_type,
+        }
+
+    def get_results(
+        self,
+        limit: int = 50,
+        traffic_type: str | None = None,
+        verdict: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if not traffic_type and not verdict and limit > 0:
+            raw_items = self._client.lrange(KEY_RESULTS, -limit, -1)
+            return [self._decode_json_item(item) for item in raw_items]
+
+        raw_items = self._client.lrange(KEY_RESULTS, 0, -1)
+        items = [self._decode_json_item(item) for item in raw_items]
+        if traffic_type:
+            items = [r for r in items if r.get("traffic_type") == traffic_type]
+        if verdict:
+            items = [r for r in items if r.get("verdict") == verdict]
+        if limit > 0:
+            items = items[-limit:]
+        return items
+
+    def get_report(self, limit: int = 100) -> dict[str, Any]:
+        _, summary, _ = self._read_stats_snapshot()
+        if limit > 0:
+            raw_mismatches = self._client.lrange(KEY_MISMATCHES, -limit, -1)
+        else:
+            raw_mismatches = self._client.lrange(KEY_MISMATCHES, 0, -1)
+        mismatches = [self._decode_json_item(item) for item in raw_mismatches]
+        return {
+            "summary": summary,
+            "mismatch_count": len(mismatches),
+            "mismatches": mismatches,
+        }
+
+    def reset(self) -> None:
+        # Delete keys individually to remain Redis Cluster hash-slot safe.
+        for key in list(self._client.scan_iter(match=f"{KEY_PENDING_PREFIX}*")):
+            self._client.delete(key)
+        for fixed_key in (
+            KEY_PENDING_TYPE_READ,
+            KEY_PENDING_TYPE_WRITE,
+            KEY_DEADLINES,
+            KEY_STATS,
+            KEY_RESULTS,
+            KEY_MISMATCHES,
+        ):
+            self._client.delete(fixed_key)
+
+
 def create_state_store(
     backend: str | None = None,
     *,
     max_results: int = DEFAULT_MAX_RESULTS,
+    redis_client: Any | None = None,
 ) -> DiffStateStore:
     """Create a DiffStateStore instance selected by STATE_STORE_BACKEND."""
     selected = (
@@ -280,6 +604,8 @@ def create_state_store(
     ).strip().lower()
     if selected == "memory":
         return InMemoryStateStore(max_results=max_results)
+    if selected == "redis":
+        return RedisStateStore(client=redis_client, max_results=max_results)
     raise ValueError(
-        f"Unsupported STATE_STORE_BACKEND: {selected!r} (supported: 'memory')"
+        f"Unsupported STATE_STORE_BACKEND: {selected!r} (supported: 'memory', 'redis')"
     )

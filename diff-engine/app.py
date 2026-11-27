@@ -5,6 +5,8 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
+import socket
 import sys
 import threading
 import time
@@ -45,7 +47,38 @@ CANDIDATE_TOPIC = os.getenv("CANDIDATE_TOPIC", "shadow-diff-candidate")
 WRITE_PRIMARY_TOPIC = os.getenv("WRITE_PRIMARY_TOPIC", "shadow-diff-write-primary")
 WRITE_CANDIDATE_TOPIC = os.getenv("WRITE_CANDIDATE_TOPIC", "shadow-diff-write-candidate")
 JOIN_TTL_SECONDS = float(os.getenv("JOIN_TTL_SECONDS", "15"))
-REPORT_PATH = os.getenv("REPORT_PATH", "/app/reports/diff-results.jsonl")
+_DEFAULT_REPORT_PATH = "/app/reports/diff-results.jsonl"
+
+
+def _sanitize_instance_id(raw: str) -> str:
+    """Sanitize instance identifier so it is safe to embed in a filename."""
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw.strip())
+    return cleaned or "instance"
+
+
+def _resolve_report_path() -> tuple[str, str]:
+    """Resolve per-instance JSONL report path while preserving single-instance compatibility."""
+    explicit_instance = (
+        os.getenv("DIFF_ENGINE_INSTANCE_ID") or os.getenv("INSTANCE_ID") or ""
+    ).strip()
+    instance_id = _sanitize_instance_id(explicit_instance or socket.gethostname())
+    raw_report_path = os.getenv("REPORT_PATH")
+    base_path = raw_report_path if raw_report_path is not None else _DEFAULT_REPORT_PATH
+    backend = os.getenv("STATE_STORE_BACKEND", "memory").strip().lower()
+
+    if "{instance_id}" in base_path:
+        return instance_id, base_path.format(instance_id=instance_id)
+
+    # Separate JSONL files per instance whenever an explicit instance ID is provided,
+    # when running in shared Redis mode, or when using the default report path.
+    if explicit_instance or backend == "redis" or raw_report_path is None:
+        stem, ext = os.path.splitext(base_path)
+        return instance_id, f"{stem}-{instance_id}{ext}"
+
+    return instance_id, base_path
+
+
+INSTANCE_ID, REPORT_PATH = _resolve_report_path()
 
 NOISE_FIELDS = {
     "serverTime",
