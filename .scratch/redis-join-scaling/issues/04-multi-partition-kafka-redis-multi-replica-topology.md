@@ -4,10 +4,10 @@
 
 **Blocked by:** 03: Cross-Instance Timeout Claiming via Redis Sorted Set
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 容器編排新增單節點 `redis:7-alpine` 服務並具備健康檢查，比對引擎於 Redis 與 Kafka 初始化皆就緒後啟動
-- [ ] Kafka 主題初始化將 `shadow-diff-primary`、`shadow-diff-candidate`、`shadow-diff-write-primary` 與 `shadow-diff-write-candidate` 建立為多 Partition（預設 4，可透過環境變數調整），且 `shadow-diff-write-requests` 嚴格維持 `PartitionCount: 1`
-- [ ] 維持 ADR-0001（Kafka 鎖定 `apache/kafka:3.9.2`）與 ADR-0002（APISIX 內部迴圈採集路由零侵入設計），`write-replay-worker` 維持單實例保序重播
-- [ ] 同時啟動至少 2 個比對引擎實例，共用相同 Kafka `group.id` 與 Redis 連線，且各自具備獨立實例識別碼與對外可存取的查詢端點
-- [ ] 單一啟動指令可順利拉起全部容器並通過健康檢查，Kafka Consumer Group 顯示多個比對引擎實例皆成功分配到 Partition
+- [x] 容器編排新增單節點 `redis:7-alpine` 服務並具備健康檢查，比對引擎於 Redis 與 Kafka 初始化皆就緒後啟動
+- [x] Kafka 主題初始化將 `shadow-diff-primary`、`shadow-diff-candidate`、`shadow-diff-write-primary` 與 `shadow-diff-write-candidate` 建立為多 Partition（預設 4，可透過環境變數調整），且 `shadow-diff-write-requests` 嚴格維持 `PartitionCount: 1`
+- [x] 維持 ADR-0001（Kafka 鎖定 `apache/kafka:3.9.2`）與 ADR-0002（APISIX 內部迴圈採集路由零侵入設計），`write-replay-worker` 維持單實例保序重播
+- [x] 同時啟動至少 2 個比對引擎實例，共用相同 Kafka `group.id` 與 Redis 連線，且各自具備獨立實例識別碼與對外可存取的查詢端點
+- [x] 單一啟動指令可順利拉起全部容器並通過健康檢查，Kafka Consumer Group 顯示多個比對引擎實例皆成功分配到 Partition
