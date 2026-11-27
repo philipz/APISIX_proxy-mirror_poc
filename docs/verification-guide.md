@@ -10,11 +10,12 @@
 
 | 階段 | 目標 | 核心機制 | 主要驗證腳本 |
 | :--- | :--- | :--- | :--- |
-| **Phase 0：環境啟動** | 啟動 7 個服務容器並確認 5 個 Kafka 主題就緒 | Docker Compose + Kafka 3.9.2 KRaft | `docker compose up -d --build` |
+| **Phase 0：環境啟動** | 啟動 9 個服務容器（含 Redis 與 2 個 Diff Engine 實例）並確認 5 個 Kafka 主題就緒 | Docker Compose + Kafka 3.9.2 KRaft（4 分區比對主題 + 1 分區寫入錄製）+ Redis 7 | `docker compose up -d --build` |
 | **Phase 1：Read 鏡像驗證** | 驗證 `GET` 請求零侵入鏡像、JSON/HTML 語意比對與故障隔離 | APISIX `proxy-mirror` + `/_shadow/*` 內部迴圈 | `scripts/verify_scenarios.py` |
 | **Phase 2：Write 錄製重播與三維度 Diff** | 驗證 `POST/PUT/DELETE` 無雙寫錄製、保序重播、ID Mapping、Side-Effect 隔離與三維度比對 | `kafka-logger` → `write-replay-worker` → `diff-engine` | `scripts/verify_write_e2e_regression.py` |
+| **Phase 2.5：高 QPS 多實例擴展驗證** | 驗證多分區 Kafka + Redis 合流視窗 + 多實例 Diff Engine 的 Read/Write 配對率、0 重複判決、跨實例視圖一致性與逾時隔離 | 4-Partition Kafka + Redis Lua 原子合流／逾時搶佔 + `diff-engine` (`18083`/`18085`) | `scripts/verify_multi_replica_scaling.py` |
 | **Phase 3：Stage 4 灰階切寫與回滾** | 驗證 `traffic-split` 條件／權重切流、反向同步護欄與秒級無損回滾 | `conf/apisix-stage4-canary.yaml` + `reverse_sync_guardrail.py` | `scripts/verify_canary_cutover_rollback.py` |
-| **Phase 4：單元測試與壓測** | 驗證全專案單元測試與高併發／Kafka 斷線背壓隔離 | `pytest`（38 項）+ `k6` | `pytest`、`scripts/k6_load_test.js` |
+| **Phase 4：單元測試與壓測** | 驗證全專案單元測試（含 Redis 狀態機與拓樸契約）與高併發／Kafka 斷線背壓隔離 | `pytest`（67 項）+ `k6` | `pytest`、`scripts/k6_load_test.js` |
 
 ---
 
@@ -30,32 +31,43 @@
 ### 2.2 啟動所有服務
 
 ```bash
+# 預設 4 分區比對主題 + Redis + 2 個 Diff Engine 實例
 docker compose up -d --build
 docker compose ps
+
+# 如需調整比對主題分區數（例如 8 分區；shadow-diff-write-requests 仍維持 1 分區）
+# DIFF_TOPIC_PARTITIONS=8 docker compose up -d --build
 ```
 
-確認以下 7 個容器皆為 `Up`（`poc-kafka` 為 `healthy`，`poc-kafka-init` 為初始化完成後退出）：
+確認以下 9 個常駐容器皆為 `Up`（`poc-kafka`、`poc-redis`、`poc-diff-engine`、`poc-diff-engine-2` 為 `healthy`，`poc-kafka-init` 為初始化完成後退出）：
 
 | 容器名稱 | 角色 | 本機埠號 | 用途說明 |
 | :--- | :--- | :--- | :--- |
 | `poc-apisix` | API Gateway | `9080` | 統一入口；預設掛載 `conf/apisix.yaml` |
-| `poc-kafka` | Message Broker | `19092` | Kafka 3.9.2 KRaft，承載 Read/Write 雙端事件 |
+| `poc-kafka` | Message Broker | `19092` | Kafka 3.9.2 KRaft，4 條比對主題預設 4 Partitions、`shadow-diff-write-requests` 維持 1 Partition |
+| `poc-redis` | 共享合流狀態庫 | （內部網路） | Redis 7，承載跨實例 Lua 原子配對、逾時搶佔與叢集統計視圖 |
 | `poc-legacy-jsp` | **Primary** 舊系統 | `18081` | 舊版訂單服務，連接 Primary DB（ID 號段 `10001+`） |
 | `poc-springboot` | **Candidate** 新系統 | `18082` | 新版訂單服務，連接 Shadow DB（ID 號段 `50001+`），含 `/_mock/behavior` 故障注入 |
-| `poc-diff-engine` | 比對引擎 | `18083` | 滑動視窗合流、JSON/HTML 正規化、Write 三維度 Diff 與報表 API |
+| `poc-diff-engine` | 比對引擎實例 1 | `18083` | 共享 `apisix-shadow-diff-engine` Consumer Group 與 Redis，輸出 `reports/diff-results-diff-engine-1.jsonl` |
+| `poc-diff-engine-2` | 比對引擎實例 2 | `18085` | 共享 `apisix-shadow-diff-engine` Consumer Group 與 Redis，輸出 `reports/diff-results-diff-engine-2.jsonl` |
 | `poc-side-effects` | 外部副作用 Mock | `18084` | 擷取 Primary/Candidate 外部呼叫 Payload，隔離真實外部動作 |
-| `poc-write-replay-worker` | Write 重播 Worker | （無對外埠） | 消費 `shadow-diff-write-requests`、維護 `id_mapping.db`、重播並查詢雙端 DB |
+| `poc-write-replay-worker` | Write 重播 Worker | （無對外埠） | 單實例保序消費 `shadow-diff-write-requests`、維護 `id_mapping.db`、重播並查詢雙端 DB |
 
-### 2.3 檢查 Kafka 主題與服務健康度
+### 2.3 檢查 Kafka 主題分區、Redis 與雙實例健康度
 
 ```bash
-# 1. 確認 5 個 Kafka 主題皆已建立，且 shadow-diff-write-requests 為 PartitionCount: 1（確保全域 FIFO）
-docker exec poc-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+# 1. 確認 4 條比對主題為 PartitionCount: 4，且 shadow-diff-write-requests 為 PartitionCount: 1（確保全域 FIFO）
+docker exec poc-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic shadow-diff-primary
+docker exec poc-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic shadow-diff-candidate
+docker exec poc-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic shadow-diff-write-primary
+docker exec poc-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic shadow-diff-write-candidate
 docker exec poc-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic shadow-diff-write-requests
 
-# 2. 確認各服務 API 回應正常
+# 2. 確認 Redis 與各服務 API（含雙 Diff Engine 實例）回應正常
+docker exec poc-redis redis-cli ping
 curl -s http://127.0.0.1:18082/_mock/stats
 curl -s http://127.0.0.1:18083/stats
+curl -s http://127.0.0.1:18085/stats
 curl -s http://127.0.0.1:18084/_side-effects/stats
 ```
 
@@ -186,6 +198,29 @@ docker exec poc-write-replay-worker python -c \
 
 ---
 
+## 四之五、Phase 2.5：高 QPS 多實例擴展與跨實例一致性驗測（`feat/high-qps-arch`）
+
+在 `feat/high-qps-arch` 分支中，比對層已升級為 **4-Partition Kafka + Redis 共享合流視窗 + 雙實例無狀態 Diff Engine（`18083` 與 `18085`）**。啟動容器後，請執行下列腳本進行高併發跨實例端對端驗測：
+
+```bash
+python3 scripts/verify_multi_replica_scaling.py
+# 可自訂請求數與併發度（預設 160 JSON + 50 JSP HTML = 210 Read 與 1 條 Write 鏈）：
+# python3 scripts/verify_multi_replica_scaling.py --read-json 160 --read-jsp 50 --write-chains 1 --concurrency 8
+```
+
+通過時會輸出 `ALL MULTI-REPLICA SCALING E2E CHECKS PASSED!`，完整涵蓋五個檢核階段：
+1. **基準重置與雙實例歸零**：透過 `http://127.0.0.1:18083/reset` 重置叢集後，確認 `18083` 與 `18085` 回傳的 `/stats` 與 `/report` 皆完全歸零。
+2. **高併發 Read + Write 鏈路發送**：透過 APISIX `9080` 併發送出 210 筆 Read 請求（160 筆 JSON + 50 筆 JSP HTML）與完整 Write 生命週期鏈（`POST → PUT → DELETE`）。
+3. **跨實例合流、配對率與零重複判決**：同時比對 `18083` 與 `18085` 的 `GET /stats` 與 `GET /report` 必須完全一致；驗證 Read 與 Write 配對率皆 `>= 99.5%`、總 **Diff Verdict** 筆數嚴格等於請求總數，且 `/results` 中 0 重複 `request_id`。
+4. **跨實例 `POST /reset` 一致性**：呼叫第二實例 `http://127.0.0.1:18085/reset`，驗證兩實例查詢 `/stats` 與 `/report` 皆即時歸零。
+5. **多實例逾時隔離與原子逾時搶佔**：
+   - 注入 **Candidate** 5 秒慢回應（`{"mode":"slow","delay_ms":5000}`），確認 **Primary** 維持毫秒級 HTTP `200`。
+   - 模擬單邊 **Candidate** 缺失事件，等待 `JOIN_TTL_SECONDS` 到期後，確認雙實例透過 Redis Lua 原子搶佔全叢集僅產出 **1 筆** `SHADOW_MISSING_OR_TIMEOUT`（附帶正確 `uri` 與 `traffic_type`），且雙實例 `/stats`、`/report` 與 `/results` 完全一致。
+
+> **驗證各實例獨立 JSONL 輸出**：可檢查 `reports/diff-results-diff-engine-1.jsonl` 與 `reports/diff-results-diff-engine-2.jsonl`，確認兩個實例各自寫入專屬檔案而無交錯損毀。
+
+---
+
 ## 五、Phase 3：Stage 4 灰階切寫與秒級回滾驗測步驟
 
 完成 Phase 1 與 Phase 2 且確認 Read／Write 皆無未解釋之 `BUSINESS_MISMATCH` 後，即可驗證 Stage 4 的 `traffic-split` 灰階切寫、反向同步護欄（Candidate DB → Primary DB）與秒級無損回滾。
@@ -243,15 +278,15 @@ python3 scripts/reverse_sync_guardrail.py \
 
 ## 六、Phase 4：自動化單元測試與壓測
 
-### 6.1 執行全套單元測試（Ticket 01–06，共 38 項）
+### 6.1 執行全套單元測試（Ticket 01–06 + Redis Join 01–05，共 67 項）
 
 ```bash
 uv run --with fastapi --with httpx --with deepdiff --with beautifulsoup4 \
-  --with pyyaml --with pytest --with confluent-kafka \
+  --with pyyaml --with pytest --with confluent-kafka --with redis \
   pytest -q
 ```
 
-預期輸出：`38 passed`。
+預期輸出：`67 passed`。
 
 ### 6.2 壓測與 Kafka 停機背壓隔離測試（劇本 6）
 
