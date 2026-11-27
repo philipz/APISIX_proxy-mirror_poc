@@ -59,20 +59,17 @@ services:
       - /bin/sh
       - -c
       - |
-        PARTITIONS="$${DIFF_TOPIC_PARTITIONS:-4}"
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-primary --partitions "$${PARTITIONS}" --replication-factor 1
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-candidate --partitions "$${PARTITIONS}" --replication-factor 1
+        set -e
+        for topic in shadow-diff-primary shadow-diff-candidate shadow-diff-write-primary shadow-diff-write-candidate; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic "$$topic" --partitions "$${DIFF_TOPIC_PARTITIONS}" --replication-factor 1
+        done
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-write-requests --partitions 1 --replication-factor 1
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-write-primary --partitions "$${PARTITIONS}" --replication-factor 1
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-write-candidate --partitions "$${PARTITIONS}" --replication-factor 1
     networks:
       - poc-net
 
   redis:
     image: redis:7-alpine
     container_name: poc-redis
-    ports:
-      - "16379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
