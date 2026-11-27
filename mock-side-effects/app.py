@@ -1,5 +1,6 @@
 """Mock / No-Op Side-Effect Adapter Service capturing Primary and Candidate side effects."""
 
+from collections import OrderedDict
 from datetime import datetime, timezone
 import threading
 from typing import Any, Literal
@@ -8,8 +9,9 @@ from fastapi import FastAPI, HTTPException, Request
 
 app = FastAPI(title="Mock Side-Effect Adapter Service")
 
+MAX_CAPTURED_REQUESTS = 2000
 _lock = threading.Lock()
-_captured: dict[str, dict[str, list[dict[str, Any]]]] = {}
+_captured: OrderedDict[str, dict[str, list[dict[str, Any]]]] = OrderedDict()
 _stats: dict[str, Any] = {
     "total_captured": 0,
     "by_role": {"primary": 0, "candidate": 0},
@@ -17,10 +19,20 @@ _stats: dict[str, Any] = {
 }
 
 
-def _record_effect(request_id: str, role: str, entry: dict[str, Any]) -> None:
+def _record_effect(request_id: str, role: str, effect_type: str, body: dict[str, Any]) -> None:
+    entry = {
+        "effect_type": effect_type,
+        "payload": body.get("payload", body),
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+    }
     with _lock:
-        bucket = _captured.setdefault(request_id, {"primary": [], "candidate": []})
-        bucket[role].append(entry)
+        if request_id in _captured:
+            _captured.move_to_end(request_id)
+        else:
+            _captured[request_id] = {"primary": [], "candidate": []}
+            if len(_captured) > MAX_CAPTURED_REQUESTS:
+                _captured.popitem(last=False)
+        _captured[request_id][role].append(entry)
         _stats["total_captured"] += 1
         _stats["by_role"][role] = _stats["by_role"].get(role, 0) + 1
 
@@ -41,12 +53,7 @@ async def capture_side_effect(role: Literal["primary", "candidate"], request: Re
     if not req_id:
         raise HTTPException(status_code=400, detail="Missing X-Request-Id")
 
-    entry = {
-        "effect_type": body.get("effect_type", "generic"),
-        "payload": body.get("payload", body),
-        "captured_at": datetime.now(timezone.utc).isoformat(),
-    }
-    _record_effect(req_id, role, entry)
+    _record_effect(req_id, role, str(body.get("effect_type", "generic")), body)
     return {"captured": True, "request_id": req_id, "role": role}
 
 
@@ -57,12 +64,7 @@ async def _handle_mock_endpoint(effect_type: str, request: Request) -> dict[str,
     if role not in ("primary", "candidate"):
         role = "candidate"
     if req_id:
-        entry = {
-            "effect_type": effect_type,
-            "payload": body.get("payload", body),
-            "captured_at": datetime.now(timezone.utc).isoformat(),
-        }
-        _record_effect(req_id, role, entry)
+        _record_effect(req_id, role, effect_type, body)
     return {"ok": True, "mocked": True, "effect_type": effect_type, "request_id": req_id, "role": role}
 
 

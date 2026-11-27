@@ -143,11 +143,10 @@ def test_candidate_mock_adapter_isolates_real_external_and_supports_fault_inject
     assert captured_fault["candidate"][0]["payload"]["amount"] != 1000
     assert real_calls == []
 
-    # Reset clears side_effect_mismatch flag
+    # Reset restores mode back to match
     reset_resp = c_client.post("/_mock/reset")
     assert reset_resp.status_code == 200
     assert reset_resp.json()["mode"] == "match"
-    assert reset_resp.json()["side_effect_mismatch"] is False
 
 
 def test_worker_captures_and_forwards_side_effects_to_diff_engine_3d(tmp_path: Path, monkeypatch) -> None:
@@ -255,3 +254,36 @@ def test_worker_captures_and_forwards_side_effects_to_diff_engine_3d(tmp_path: P
     assert result2["verdict"] == "BUSINESS_MISMATCH", result2
     diff_json = json.dumps(result2["diff"])
     assert "root['side_effects']" in diff_json, result2
+
+
+def test_candidate_noop_and_unknown_adapter_never_call_real_external(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SHADOW_DB_PATH", str(tmp_path / "shadow.db"))
+    monkeypatch.setenv("REAL_EXTERNAL_URL", "http://real-external.invalid/charge")
+    monkeypatch.setenv("SIDE_EFFECT_MOCK_URL", "http://mock-side-effects:8080")
+
+    repo_root = Path(__file__).resolve().parents[1]
+    sb_mod = _load_module("mock_springboot_noop_test", repo_root / "mock-springboot" / "app.py")
+    called_urls: list[str] = []
+    monkeypatch.setattr(sb_mod, "_post_side_effect", lambda url, headers, body: called_urls.append(url))
+
+    c_client = TestClient(sb_mod.app)
+
+    # noop -> zero external calls
+    monkeypatch.setenv("SIDE_EFFECT_ADAPTER", "noop")
+    r1 = c_client.post(
+        "/api/v1/orders",
+        headers={"X-Request-Id": "req-noop", "X-Replay-Worker": "true"},
+        json={"customerName": "Alice", "amount": 100, "tax": 5, "total": 105, "status": "PAID"},
+    )
+    assert r1.status_code == 200
+    assert called_urls == []
+
+    # unknown/typo adapter -> safe fallback to mock, never real external
+    monkeypatch.setenv("SIDE_EFFECT_ADAPTER", "typo-value")
+    r2 = c_client.post(
+        "/api/v1/orders",
+        headers={"X-Request-Id": "req-typo", "X-Replay-Worker": "true"},
+        json={"customerName": "Bob", "amount": 100, "tax": 5, "total": 105, "status": "PAID"},
+    )
+    assert r2.status_code == 200
+    assert called_urls == ["http://mock-side-effects:8080/_side-effects/capture/candidate"]

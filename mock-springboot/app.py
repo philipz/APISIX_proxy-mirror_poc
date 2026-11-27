@@ -38,7 +38,6 @@ DEFAULT_START_ID = 50001
 _state = {
     "mode": "match",  # match | noise | mismatch | slow | error | side_effect_mismatch
     "delay_ms": 5000,
-    "side_effect_mismatch": False,
     "read_requests": 0,
     "write_requests": 0,
     "replayed_write_requests": 0,
@@ -139,7 +138,6 @@ def _upsert_order(order_id: str, data: dict, method: str, mode: str) -> dict:
 class BehaviorConfig(BaseModel):
     mode: Literal["match", "noise", "mismatch", "slow", "error", "side_effect_mismatch"] = "match"
     delay_ms: int = 5000
-    side_effect_mismatch: bool | None = None
 
 
 @app.post("/_mock/behavior")
@@ -147,15 +145,10 @@ async def set_behavior(cfg: BehaviorConfig) -> dict:
     """Dynamically configure Candidate response behavior for test scenarios."""
     _state["mode"] = cfg.mode
     _state["delay_ms"] = cfg.delay_ms
-    if cfg.side_effect_mismatch is not None:
-        _state["side_effect_mismatch"] = cfg.side_effect_mismatch
-    else:
-        _state["side_effect_mismatch"] = cfg.mode == "side_effect_mismatch"
     return {
         "status": "updated",
         "mode": _state["mode"],
         "delay_ms": _state["delay_ms"],
-        "side_effect_mismatch": _state["side_effect_mismatch"],
     }
 
 
@@ -170,7 +163,6 @@ async def reset_stats() -> dict:
     """Reset counters and restore default match behavior."""
     _state["mode"] = "match"
     _state["delay_ms"] = 5000
-    _state["side_effect_mismatch"] = False
     _state["read_requests"] = 0
     _state["write_requests"] = 0
     _state["replayed_write_requests"] = 0
@@ -315,16 +307,18 @@ def _emit_candidate_side_effect(
     if not req_id:
         return
 
-    if adapter == "mock":
-        mock_base = os.getenv("SIDE_EFFECT_MOCK_URL", "").rstrip("/")
-        if not mock_base:
-            return
-        target_url = f"{mock_base}/_side-effects/capture/candidate"
-    else:
+    if adapter == "noop":
+        return
+    if adapter == "real":
         real_url = os.getenv("REAL_EXTERNAL_URL", "").rstrip("/")
         if not real_url:
             return
         target_url = real_url
+    else:
+        mock_base = os.getenv("SIDE_EFFECT_MOCK_URL", "").rstrip("/")
+        if not mock_base:
+            return
+        target_url = f"{mock_base}/_side-effects/capture/candidate"
 
     if method == "DELETE":
         payload = {"event": "ORDER_CANCELLED", "orderId": order_id}
@@ -341,7 +335,7 @@ def _emit_candidate_side_effect(
         }
         effect_type = "payment_charge"
 
-    if _state["mode"] == "side_effect_mismatch" or _state.get("side_effect_mismatch"):
+    if _state["mode"] == "side_effect_mismatch":
         if effect_type == "mq_publish":
             payload["event"] = "ORDER_MISMATCHED"
         else:
