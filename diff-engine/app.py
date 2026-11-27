@@ -27,7 +27,16 @@ WRITE_CANDIDATE_TOPIC = os.getenv("WRITE_CANDIDATE_TOPIC", "shadow-diff-write-ca
 JOIN_TTL_SECONDS = float(os.getenv("JOIN_TTL_SECONDS", "15"))
 REPORT_PATH = os.getenv("REPORT_PATH", "/app/reports/diff-results.jsonl")
 
-NOISE_FIELDS = {"serverTime", "traceId", "generatedAt", "updated_at"}
+NOISE_FIELDS = {
+    "serverTime",
+    "traceId",
+    "generatedAt",
+    "updated_at",
+    "created_at",
+    "createdAt",
+    "updatedAt",
+}
+MAPPED_ID_FIELDS = {"orderId", "order_id", "id"}
 
 _lock = threading.Lock()
 _stop_event = threading.Event()
@@ -53,6 +62,27 @@ def _strip_noise(data: Any) -> Any:
         return {k: _strip_noise(v) for k, v in data.items() if k not in NOISE_FIELDS}
     if isinstance(data, list):
         return [_strip_noise(item) for item in data]
+    return data
+
+
+def _canonicalize_mapped_ids(data: Any, primary_id: str, candidate_id: str) -> Any:
+    """Replace mapped candidate_id with primary_id in known ID fields for comparison."""
+    if isinstance(data, dict):
+        out: dict[str, Any] = {}
+        for k, v in data.items():
+            if k in MAPPED_ID_FIELDS and v is not None and str(v) == candidate_id:
+                if isinstance(v, int) and not isinstance(v, bool):
+                    try:
+                        out[k] = int(primary_id)
+                    except ValueError:
+                        out[k] = primary_id
+                else:
+                    out[k] = primary_id
+            else:
+                out[k] = _canonicalize_mapped_ids(v, primary_id, candidate_id)
+        return out
+    if isinstance(data, list):
+        return [_canonicalize_mapped_ids(item, primary_id, candidate_id) for item in data]
     return data
 
 
@@ -155,8 +185,17 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
         }
 
     if is_write:
-        p_compare: Any = {"http": p_norm, "db": _strip_noise(primary_msg.get("db_row"))}
-        c_compare: Any = {"http": c_norm, "db": _strip_noise(candidate_msg.get("db_row"))}
+        p_db = _strip_noise(primary_msg.get("db_row"))
+        c_db = _strip_noise(candidate_msg.get("db_row"))
+        id_mapping = candidate_msg.get("id_mapping") or primary_msg.get("id_mapping")
+        if isinstance(id_mapping, dict):
+            mapped_p = id_mapping.get("primary_id")
+            mapped_c = id_mapping.get("candidate_id")
+            if mapped_p and mapped_c and str(mapped_p) != str(mapped_c):
+                c_norm = _canonicalize_mapped_ids(c_norm, str(mapped_p), str(mapped_c))
+                c_db = _canonicalize_mapped_ids(c_db, str(mapped_p), str(mapped_c))
+        p_compare: Any = {"http": p_norm, "db": p_db}
+        c_compare: Any = {"http": c_norm, "db": c_db}
     else:
         p_compare = p_norm
         c_compare = c_norm

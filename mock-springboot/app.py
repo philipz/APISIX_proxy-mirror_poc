@@ -23,9 +23,16 @@ CREATE TABLE IF NOT EXISTS orders (
     total INTEGER NOT NULL,
     status TEXT NOT NULL,
     items_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS id_seq (
+    name TEXT PRIMARY KEY,
+    next_val INTEGER NOT NULL
+);
 """
+
+DEFAULT_START_ID = 50001
 
 _state = {
     "mode": "match",  # match | noise | mismatch | slow | error
@@ -40,42 +47,69 @@ def _db_path() -> str:
     return os.getenv("SHADOW_DB_PATH", "/data/shadow/orders.db")
 
 
-def _ensure_schema(db_path: str) -> None:
+def _ensure_schema(db_path: str, start_id: int = DEFAULT_START_ID) -> None:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(str(path)) as conn:
-        conn.execute(SCHEMA_SQL)
+        conn.executescript(SCHEMA_SQL)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(orders)").fetchall()}
+        if "created_at" not in cols:
+            conn.execute("ALTER TABLE orders ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "INSERT OR IGNORE INTO id_seq (name, next_val) VALUES ('orders', ?)",
+            (start_id,),
+        )
         conn.commit()
 
 
-def _upsert_order(order_id: str, data: dict, method: str, mode: str) -> dict:
+def _next_order_id(db_path: str) -> str:
+    _ensure_schema(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT next_val FROM id_seq WHERE name = 'orders'").fetchone()
+        next_val = int(row[0]) if row else DEFAULT_START_ID
+        conn.execute("UPDATE id_seq SET next_val = ? WHERE name = 'orders'", (next_val + 1,))
+        conn.commit()
+    return str(next_val)
+
+
+def _upsert_order(order_id: str, data: dict, method: str, mode: str, require_exists: bool = False) -> dict | None:
     db_path = _db_path()
     _ensure_schema(db_path)
 
-    customer_name = str(data.get("customerName") or f"Customer-{order_id}")
-    items = data.get("items")
-    if not isinstance(items, list):
-        qty = int(data.get("qty", 2))
-        items = [{"sku": "SKU-01", "qty": qty, "price": 500}]
-    amount = int(data.get("amount", 1000))
-    tax = int(data.get("tax", round(amount * 0.05)))
-    total = int(data.get("total", amount + tax))
-    default_status = "CREATED" if method == "POST" else "UPDATED"
-    status = str(data.get("status") or default_status)
-
-    if mode == "mismatch":
-        tax += 1
-        total += 1
-        status = "MISMATCHED"
-
-    items_json = json.dumps(items, ensure_ascii=False, sort_keys=True)
-    updated_at = datetime.now(timezone.utc).isoformat()
-
     with sqlite3.connect(db_path) as conn:
+        existing = conn.execute(
+            "SELECT created_at FROM orders WHERE order_id = ?",
+            (order_id,),
+        ).fetchone()
+        if require_exists and existing is None:
+            return None
+
+        now = datetime.now(timezone.utc).isoformat()
+        created_at = existing[0] if existing and existing[0] else now
+
+        customer_name = str(data.get("customerName") or f"Customer-{order_id}")
+        items = data.get("items")
+        if not isinstance(items, list):
+            qty = int(data.get("qty", 2))
+            items = [{"sku": "SKU-01", "qty": qty, "price": 500}]
+        amount = int(data.get("amount", 1000))
+        tax = int(data.get("tax", round(amount * 0.05)))
+        total = int(data.get("total", amount + tax))
+        default_status = "CREATED" if method == "POST" else "UPDATED"
+        status = str(data.get("status") or default_status)
+
+        if mode == "mismatch":
+            tax += 1
+            total += 1
+            status = "MISMATCHED"
+
+        items_json = json.dumps(items, ensure_ascii=False, sort_keys=True)
+
         conn.execute(
             """
-            INSERT INTO orders (order_id, customer_name, amount, tax, total, status, items_json, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO orders (order_id, customer_name, amount, tax, total, status, items_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(order_id) DO UPDATE SET
                 customer_name = excluded.customer_name,
                 amount = excluded.amount,
@@ -85,7 +119,7 @@ def _upsert_order(order_id: str, data: dict, method: str, mode: str) -> dict:
                 items_json = excluded.items_json,
                 updated_at = excluded.updated_at
             """,
-            (order_id, customer_name, amount, tax, total, status, items_json, updated_at),
+            (order_id, customer_name, amount, tax, total, status, items_json, created_at, now),
         )
         conn.commit()
 
@@ -97,6 +131,8 @@ def _upsert_order(order_id: str, data: dict, method: str, mode: str) -> dict:
         "total": total,
         "status": status,
         "items": items,
+        "createdAt": created_at,
+        "updatedAt": now,
     }
 
 
@@ -147,13 +183,15 @@ async def reset_db(request: Request) -> dict:
     now = datetime.now(timezone.utc).isoformat()
     with sqlite3.connect(db_path) as conn:
         conn.execute("DROP TABLE IF EXISTS orders")
-        conn.execute(SCHEMA_SQL)
+        conn.execute("DROP TABLE IF EXISTS id_seq")
+        conn.executescript(SCHEMA_SQL)
+        conn.execute("INSERT INTO id_seq (name, next_val) VALUES ('orders', ?)", (DEFAULT_START_ID,))
         for order in orders:
             items_json = json.dumps(order.get("items", []), ensure_ascii=False, sort_keys=True)
             conn.execute(
                 """
-                INSERT INTO orders (order_id, customer_name, amount, tax, total, status, items_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO orders (order_id, customer_name, amount, tax, total, status, items_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(order["order_id"]),
@@ -163,6 +201,7 @@ async def reset_db(request: Request) -> dict:
                     int(order["total"]),
                     str(order["status"]),
                     items_json,
+                    now,
                     now,
                 ),
             )
@@ -231,14 +270,49 @@ async def get_order_detail(id: str = Query(default="1001")) -> JSONResponse:
     return JSONResponse(content=payload)
 
 
-@app.api_route("/api/v1/orders/{order_id}", methods=["POST", "PUT", "DELETE"])
-async def write_order(order_id: str, request: Request) -> JSONResponse:
-    """Persist replayed writes to Shadow DB and track unexpected non-worker writes."""
+def _parse_json_dict(body: bytes) -> dict:
+    try:
+        data = json.loads(body.decode("utf-8")) if body else {}
+        return data if isinstance(data, dict) else {}
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+
+
+def _track_write_origin(request: Request) -> None:
     is_replay_worker = request.headers.get("x-replay-worker", "").lower() == "true"
     if is_replay_worker:
         _state["replayed_write_requests"] += 1
     else:
         _state["write_requests"] += 1
+
+
+@app.post("/api/v1/orders")
+async def create_order(request: Request) -> JSONResponse:
+    """Create a new order in Shadow DB with auto-incremented Candidate ID."""
+    _track_write_origin(request)
+    fault_resp = await _apply_fault_injection()
+    if fault_resp is not None:
+        return fault_resp
+
+    body = await request.body()
+    data = _parse_json_dict(body)
+    order_id = _next_order_id(_db_path())
+    persisted = _upsert_order(order_id, data, "POST", _state["mode"], require_exists=False)
+    return JSONResponse(
+        content={
+            "ok": True,
+            **persisted,
+            "method": "POST",
+            "bytes": len(body),
+            "serverTime": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+
+
+@app.api_route("/api/v1/orders/{order_id}", methods=["POST", "PUT", "DELETE"])
+async def write_order(order_id: str, request: Request) -> JSONResponse:
+    """Persist replayed writes to Shadow DB and track unexpected non-worker writes."""
+    _track_write_origin(request)
 
     fault_resp = await _apply_fault_injection()
     if fault_resp is not None:
@@ -249,8 +323,13 @@ async def write_order(order_id: str, request: Request) -> JSONResponse:
         db_path = _db_path()
         _ensure_schema(db_path)
         with sqlite3.connect(db_path) as conn:
-            conn.execute("DELETE FROM orders WHERE order_id = ?", (order_id,))
+            cur = conn.execute("DELETE FROM orders WHERE order_id = ?", (order_id,))
             conn.commit()
+        if cur.rowcount == 0:
+            return JSONResponse(
+                status_code=404,
+                content={"ok": False, "error": "Order not found", "orderId": order_id},
+            )
         return JSONResponse(
             content={
                 "ok": True,
@@ -261,14 +340,19 @@ async def write_order(order_id: str, request: Request) -> JSONResponse:
             }
         )
 
-    try:
-        data = json.loads(body.decode("utf-8")) if body else {}
-        if not isinstance(data, dict):
-            data = {}
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        data = {}
-
-    persisted = _upsert_order(order_id, data, request.method, _state["mode"])
+    data = _parse_json_dict(body)
+    persisted = _upsert_order(
+        order_id,
+        data,
+        request.method,
+        _state["mode"],
+        require_exists=(request.method == "PUT"),
+    )
+    if persisted is None:
+        return JSONResponse(
+            status_code=404,
+            content={"ok": False, "error": "Order not found", "orderId": order_id},
+        )
     return JSONResponse(
         content={
             "ok": True,

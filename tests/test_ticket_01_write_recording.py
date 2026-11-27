@@ -23,7 +23,8 @@ def test_order_write_primary_only_excludes_proxy_mirror_and_keeps_request_id() -
     config = _load_apisix_config()
     route = _get_route(config, "order-write-primary-only")
 
-    assert route["uri"] == "/legacy/api/orders/*"
+    uris = route.get("uris") or ([route["uri"]] if "uri" in route else [])
+    assert "/legacy/api/orders/*" in uris
     assert route["methods"] == ["POST", "PUT", "DELETE"]
     assert route["upstream_id"] == "legacy-jsp-upstream"
 

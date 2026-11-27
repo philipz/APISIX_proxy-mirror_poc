@@ -46,7 +46,7 @@ routes:
 
   # 路由 2：寫入異動路由（明確排除 proxy-mirror，防範重複寫入；改以 kafka-logger 錄製請求與 Primary 回應）
   - id: order-write-primary-only
-    uri: /legacy/api/orders/*
+    uris: ["/legacy/api/orders", "/legacy/api/orders/*"]
     methods: ["POST", "PUT", "DELETE"]
     upstream_id: legacy-jsp-upstream
     plugins:
