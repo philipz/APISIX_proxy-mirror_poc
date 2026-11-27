@@ -23,7 +23,12 @@ CREATE TABLE IF NOT EXISTS orders (
     total INTEGER NOT NULL,
     status TEXT NOT NULL,
     items_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS id_seq (
+    name TEXT PRIMARY KEY,
+    next_val INTEGER NOT NULL
 );
 """
 
@@ -49,7 +54,11 @@ DEFAULT_BASELINE_ORDERS: list[dict] = [
 ]
 
 
-def init_sqlite_db(db_path: str, baseline_orders: list[dict] | None = None) -> list[dict]:
+def init_sqlite_db(
+    db_path: str,
+    baseline_orders: list[dict] | None = None,
+    start_id: int = 10001,
+) -> list[dict]:
     """Reset a SQLite database to the identical baseline orders snapshot."""
     orders = baseline_orders if baseline_orders is not None else DEFAULT_BASELINE_ORDERS
     path = Path(db_path)
@@ -58,13 +67,15 @@ def init_sqlite_db(db_path: str, baseline_orders: list[dict] | None = None) -> l
 
     with sqlite3.connect(str(path)) as conn:
         conn.execute("DROP TABLE IF EXISTS orders")
-        conn.execute(SCHEMA_SQL)
+        conn.execute("DROP TABLE IF EXISTS id_seq")
+        conn.executescript(SCHEMA_SQL)
+        conn.execute("INSERT INTO id_seq (name, next_val) VALUES ('orders', ?)", (start_id,))
         for order in orders:
             items_json = json.dumps(order.get("items", []), ensure_ascii=False, sort_keys=True)
             conn.execute(
                 """
-                INSERT INTO orders (order_id, customer_name, amount, tax, total, status, items_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO orders (order_id, customer_name, amount, tax, total, status, items_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(order["order_id"]),
@@ -74,6 +85,7 @@ def init_sqlite_db(db_path: str, baseline_orders: list[dict] | None = None) -> l
                     int(order["total"]),
                     str(order["status"]),
                     items_json,
+                    now,
                     now,
                 ),
             )
@@ -87,8 +99,8 @@ def reset_both_dbs(
     baseline_orders: list[dict] | None = None,
 ) -> dict:
     """Reset both local Primary and Candidate Shadow SQLite databases."""
-    p_orders = init_sqlite_db(primary_db_path, baseline_orders)
-    s_orders = init_sqlite_db(shadow_db_path, baseline_orders)
+    p_orders = init_sqlite_db(primary_db_path, baseline_orders, start_id=10001)
+    s_orders = init_sqlite_db(shadow_db_path, baseline_orders, start_id=50001)
     return {
         "primary_db_path": primary_db_path,
         "shadow_db_path": shadow_db_path,
