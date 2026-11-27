@@ -170,7 +170,11 @@ class WriteReplayWorker:
         self._http_replay_fn = http_replay_fn
         self._http_client: httpx.Client | None = None
         self._id_map: dict[str, str] = {}
-        self.id_mapping_db_path = id_mapping_db_path or str(Path(shadow_db_path).with_name("id_mapping.db"))
+        self.id_mapping_db_path = (
+            id_mapping_db_path
+            or os.getenv("ID_MAPPING_DB_PATH")
+            or str(Path(shadow_db_path).with_name("id_mapping.db"))
+        )
         self._load_id_mappings()
 
     def _load_id_mappings(self) -> None:

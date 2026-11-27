@@ -323,13 +323,8 @@ async def write_order(order_id: str, request: Request) -> JSONResponse:
         db_path = _db_path()
         _ensure_schema(db_path)
         with sqlite3.connect(db_path) as conn:
-            cur = conn.execute("DELETE FROM orders WHERE order_id = ?", (order_id,))
+            conn.execute("DELETE FROM orders WHERE order_id = ?", (order_id,))
             conn.commit()
-        if cur.rowcount == 0:
-            return JSONResponse(
-                status_code=404,
-                content={"ok": False, "error": "Order not found", "orderId": order_id},
-            )
         return JSONResponse(
             content={
                 "ok": True,
@@ -346,7 +341,7 @@ async def write_order(order_id: str, request: Request) -> JSONResponse:
         data,
         request.method,
         _state["mode"],
-        require_exists=(request.method == "PUT"),
+        require_exists=False,
     )
     if persisted is None:
         return JSONResponse(

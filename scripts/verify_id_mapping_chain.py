@@ -16,7 +16,7 @@ SPRINGBOOT_ADMIN = "http://127.0.0.1:18082"
 DIFF_ENGINE_ADMIN = "http://127.0.0.1:18083"
 SHADOW_CONTAINER = "poc-springboot"
 SHADOW_DB_IN_CONTAINER = "/data/shadow/orders.db"
-ID_MAPPING_DB_IN_CONTAINER = "/data/shadow/id_mapping.db"
+ID_MAPPING_DB_IN_CONTAINER = "/tmp/id_mapping.db"
 
 
 def http_json(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, dict, dict]:

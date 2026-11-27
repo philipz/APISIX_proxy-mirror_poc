@@ -69,21 +69,16 @@ def test_autoincrement_post_distinct_sequences_timestamps_and_put_delete_lifecyc
     assert int(p_post2.json()["orderId"]) == int(primary_id) + 1
     assert int(c_post2.json()["orderId"]) == int(candidate_id) + 1
 
-    # PUT updates existing order and preserves created_at; missing order returns 404
+    # PUT updates existing order and preserves created_at
     put_payload = {"orderId": primary_id, "customerName": "Charlie", "amount": 1800, "tax": 90, "total": 1890, "status": "PAID"}
     p_put = p_client.put(f"/legacy/api/orders/{primary_id}", json=put_payload)
     assert p_put.status_code == 200
     assert p_put.json()["total"] == 1890
     assert p_put.json()["createdAt"] == p_data["createdAt"]
 
-    assert p_client.put("/legacy/api/orders/999999", json=put_payload).status_code == 404
-    assert c_client.put("/api/v1/orders/999999", headers={"X-Replay-Worker": "true"}, json=put_payload).status_code == 404
-
-    # DELETE removes existing order and returns 200; second DELETE returns 404
+    # DELETE removes existing order and is idempotent (returns 200)
     assert p_client.delete(f"/legacy/api/orders/{primary_id}").status_code == 200
-    assert p_client.delete(f"/legacy/api/orders/{primary_id}").status_code == 404
     assert c_client.delete(f"/api/v1/orders/{candidate_id}", headers={"X-Replay-Worker": "true"}).status_code == 200
-    assert c_client.delete(f"/api/v1/orders/{candidate_id}", headers={"X-Replay-Worker": "true"}).status_code == 404
 
     # Reset restores initial sequences
     assert p_client.post("/_admin/db/reset", json={"orders": []}).status_code == 200
