@@ -69,6 +69,39 @@ end
 return nil
 """.strip()
 
+# Single-key Lua script (KEYS[1] = diff:deadlines) so it is Redis Cluster hash-slot safe.
+CLAIM_EXPIRED_LUA = """
+local deadlines_key = KEYS[1]
+local now = ARGV[1]
+local limit = tonumber(ARGV[2])
+
+local candidates
+if limit and limit > 0 then
+    candidates = redis.call('ZRANGEBYSCORE', deadlines_key, '-inf', now, 'LIMIT', 0, limit)
+else
+    candidates = redis.call('ZRANGEBYSCORE', deadlines_key, '-inf', now)
+end
+
+local claimed = {}
+for _, req_id in ipairs(candidates) do
+    if redis.call('ZREM', deadlines_key, req_id) == 1 then
+        table.insert(claimed, req_id)
+    end
+end
+return claimed
+""".strip()
+
+# Single-key Lua script (KEYS[1] = diff:pending:{request_id}) to atomically read and delete pending data.
+POP_PENDING_LUA = """
+local key = KEYS[1]
+local data = redis.call('HGETALL', key)
+if #data == 0 then
+    return nil
+end
+redis.call('DEL', key)
+return data
+""".strip()
+
 
 def empty_verdict_counts() -> dict[str, int]:
     """Return a zero-initialized verdict counter mapping."""
@@ -420,6 +453,8 @@ class RedisStateStore(DiffStateStore):
         self._max_results = max_results
         self._ttl_buffer_seconds = ttl_buffer_seconds
         self._upsert_and_pair_script = self._client.register_script(UPSERT_AND_PAIR_LUA)
+        self._claim_expired_script = self._client.register_script(CLAIM_EXPIRED_LUA)
+        self._pop_pending_script = self._client.register_script(POP_PENDING_LUA)
 
     @staticmethod
     def _pending_key(req_id: str) -> str:
@@ -458,9 +493,10 @@ class RedisStateStore(DiffStateStore):
         payload_json = json.dumps(payload, ensure_ascii=False)
 
         # Update cluster-safe independent keys before the single-key atomic Lua script
-        # so that SREM on pairing always runs after both sides' SADD.
+        # so that SREM/ZREM on pairing always runs after both sides' SADD/ZADD.
         self._client.hincrby(KEY_STATS, self._counter_field(role, normalized_type), 1)
         self._client.sadd(self._pending_type_key(normalized_type), req_id)
+        self._client.zadd(KEY_DEADLINES, {req_id: float(now) + float(ttl_seconds)}, nx=True)
 
         opposite_raw = self._upsert_and_pair_script(
             keys=[self._pending_key(req_id)],
@@ -479,6 +515,7 @@ class RedisStateStore(DiffStateStore):
                 self._client.srem(KEY_PENDING_TYPE_READ, req_id)
             return None
 
+        self._client.zrem(KEY_DEADLINES, req_id)
         self._client.srem(KEY_PENDING_TYPE_READ, req_id)
         self._client.srem(KEY_PENDING_TYPE_WRITE, req_id)
         opposite_payload = self._decode_json_item(opposite_raw)
@@ -486,15 +523,64 @@ class RedisStateStore(DiffStateStore):
             return payload, opposite_payload
         return opposite_payload, payload
 
+    @staticmethod
+    def _decode_hgetall(raw_pairs: Any) -> dict[str, str]:
+        if not raw_pairs:
+            return {}
+        if isinstance(raw_pairs, dict):
+            return {
+                (k.decode("utf-8") if isinstance(k, bytes) else str(k)): (
+                    v.decode("utf-8") if isinstance(v, bytes) else str(v)
+                )
+                for k, v in raw_pairs.items()
+            }
+        decoded: dict[str, str] = {}
+        it = iter(raw_pairs)
+        for k, v in zip(it, it):
+            ks = k.decode("utf-8") if isinstance(k, bytes) else str(k)
+            vs = v.decode("utf-8") if isinstance(v, bytes) else str(v)
+            decoded[ks] = vs
+        return decoded
+
     def claim_expired(
         self,
         now: float,
         ttl_seconds: float,
         batch_size: int = 100,
     ) -> list[dict[str, Any]]:
-        # Ticket 03 implements diff:deadlines + claim_expired Lua script.
-        del now, ttl_seconds, batch_size
-        return []
+        del ttl_seconds  # Deadlines are stored as first_seen + ttl_seconds in diff:deadlines.
+        raw_ids = self._claim_expired_script(
+            keys=[KEY_DEADLINES],
+            args=[str(float(now)), str(int(batch_size))],
+        )
+        if not raw_ids:
+            return []
+
+        expired: list[dict[str, Any]] = []
+        for raw_id in raw_ids:
+            req_id = raw_id.decode("utf-8") if isinstance(raw_id, bytes) else str(raw_id)
+            raw_fields = self._pop_pending_script(keys=[self._pending_key(req_id)], args=[])
+            self._client.srem(KEY_PENDING_TYPE_READ, req_id)
+            self._client.srem(KEY_PENDING_TYPE_WRITE, req_id)
+            if not raw_fields:
+                continue
+
+            fields = self._decode_hgetall(raw_fields)
+            primary_raw = fields.get("primary")
+            candidate_raw = fields.get("candidate")
+            first_seen_raw = fields.get("first_seen")
+            expired.append(
+                {
+                    "request_id": req_id,
+                    "primary": self._decode_json_item(primary_raw) if primary_raw is not None else None,
+                    "candidate": (
+                        self._decode_json_item(candidate_raw) if candidate_raw is not None else None
+                    ),
+                    "traffic_type": fields.get("traffic_type"),
+                    "first_seen": float(first_seen_raw) if first_seen_raw is not None else None,
+                }
+            )
+        return expired
 
     def _rpush_bounded(self, key: str, serialized: str) -> None:
         self._client.rpush(key, serialized)
