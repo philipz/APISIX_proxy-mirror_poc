@@ -15,7 +15,7 @@
 | **Phase 2：Write 錄製重播與三維度 Diff** | 驗證 `POST/PUT/DELETE` 無雙寫錄製、保序重播、ID Mapping、Side-Effect 隔離與三維度比對 | `kafka-logger` → `write-replay-worker` → `diff-engine` | `scripts/verify_write_e2e_regression.py` |
 | **Phase 2.5：高 QPS 多實例擴展驗證** | 驗證多分區 Kafka + Redis 合流視窗 + 多實例 Diff Engine 的 Read/Write 配對率、0 重複判決、跨實例視圖一致性與逾時隔離 | 4-Partition Kafka + Redis Lua 原子合流／逾時搶佔 + `diff-engine` (`18083`/`18085`) | `scripts/verify_multi_replica_scaling.py` |
 | **Phase 3：Stage 4 灰階切寫與回滾** | 驗證 `traffic-split` 條件／權重切流、反向同步護欄與秒級無損回滾 | `conf/apisix-stage4-canary.yaml` + `reverse_sync_guardrail.py` | `scripts/verify_canary_cutover_rollback.py` |
-| **Phase 4：單元測試與壓測** | 驗證全專案單元測試（含 Redis 狀態機與拓樸契約）與高併發／Kafka 斷線背壓隔離 | `pytest`（67 項）+ `k6` | `pytest`、`scripts/k6_load_test.js` |
+| **Phase 4：單元測試與壓測** | 驗證全專案單元測試（含 Redis 狀態機與拓樸契約）與高併發／Kafka 斷線背壓隔離 | `pytest`（71 項）+ `k6` | `pytest`、`scripts/k6_load_test.js` |
 
 ---
 
@@ -208,10 +208,11 @@ python3 scripts/verify_multi_replica_scaling.py
 # python3 scripts/verify_multi_replica_scaling.py --read-json 160 --read-jsp 50 --write-chains 1 --concurrency 8
 ```
 
-通過時會輸出 `ALL MULTI-REPLICA SCALING E2E CHECKS PASSED!`，完整涵蓋五個檢核階段：
+通過時會輸出 `ALL MULTI-REPLICA SCALING E2E CHECKS PASSED!`，完整涵蓋六個檢核階段：
+0. **Kafka 分區拓樸與 Consumer Group 前置驗證**：於 `poc-kafka` 檢查 4 條比對主題皆為預期分區數（預設 `4`，可透過 `KAFKA_DIFF_PARTITIONS` 調整）、`shadow-diff-write-requests` 為 `1`，並確認 `apisix-shadow-diff-engine` Consumer Group 至少有 2 個活躍實例共同分配全部分區。
 1. **基準重置與雙實例歸零**：透過 `http://127.0.0.1:18083/reset` 重置叢集後，確認 `18083` 與 `18085` 回傳的 `/stats` 與 `/report` 皆完全歸零。
 2. **高併發 Read + Write 鏈路發送**：透過 APISIX `9080` 併發送出 210 筆 Read 請求（160 筆 JSON + 50 筆 JSP HTML）與完整 Write 生命週期鏈（`POST → PUT → DELETE`）。
-3. **跨實例合流、配對率與零重複判決**：同時比對 `18083` 與 `18085` 的 `GET /stats` 與 `GET /report` 必須完全一致；驗證 Read 與 Write 配對率皆 `>= 99.5%`、總 **Diff Verdict** 筆數嚴格等於請求總數，且 `/results` 中 0 重複 `request_id`。
+3. **跨實例合流、配對率、零重複判決與多實例消費證明**：同時比對 `18083` 與 `18085` 的 `GET /stats` 與 `GET /report` 必須完全一致；驗證 Read 與 Write 配對率皆 `>= 99.5%`、總 **Diff Verdict** 筆數嚴格等於請求總數、`/results` 中 0 重複 `request_id`，並讀取 `reports/diff-results-diff-engine-1.jsonl` 與 `reports/diff-results-diff-engine-2.jsonl` 證實兩個實例皆實際產出不重疊的本次請求判決。
 4. **跨實例 `POST /reset` 一致性**：呼叫第二實例 `http://127.0.0.1:18085/reset`，驗證兩實例查詢 `/stats` 與 `/report` 皆即時歸零。
 5. **多實例逾時隔離與原子逾時搶佔**：
    - 注入 **Candidate** 5 秒慢回應（`{"mode":"slow","delay_ms":5000}`），確認 **Primary** 維持毫秒級 HTTP `200`。
@@ -278,7 +279,7 @@ python3 scripts/reverse_sync_guardrail.py \
 
 ## 六、Phase 4：自動化單元測試與壓測
 
-### 6.1 執行全套單元測試（Ticket 01–06 + Redis Join 01–05，共 67 項）
+### 6.1 執行全套單元測試（Ticket 01–06 + Redis Join 01–05，共 71 項）
 
 ```bash
 uv run --with fastapi --with httpx --with deepdiff --with beautifulsoup4 \
@@ -286,7 +287,7 @@ uv run --with fastapi --with httpx --with deepdiff --with beautifulsoup4 \
   pytest -q
 ```
 
-預期輸出：`67 passed`。
+預期輸出：`71 passed`。
 
 ### 6.2 壓測與 Kafka 停機背壓隔離測試（劇本 6）
 

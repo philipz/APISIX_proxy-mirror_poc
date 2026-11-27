@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import sys
 
@@ -86,6 +87,160 @@ def _make_report(stats: dict, mismatches: list[dict] | None = None) -> dict:
     }
 
 
+def _sample_topics_describe(diff_partitions: int = 4, write_req_partitions: int = 1) -> str:
+    topics = [
+        ("shadow-diff-primary", diff_partitions),
+        ("shadow-diff-candidate", diff_partitions),
+        ("shadow-diff-write-primary", diff_partitions),
+        ("shadow-diff-write-candidate", diff_partitions),
+        ("shadow-diff-write-requests", write_req_partitions),
+    ]
+    lines = []
+    for topic, count in topics:
+        lines.append(
+            f"Topic: {topic}\tTopicId: id-{topic}\tPartitionCount: {count}\tReplicationFactor: 1\tConfigs:"
+        )
+        for part in range(count):
+            lines.append(f"\tTopic: {topic}\tPartition: {part}\tLeader: 1\tReplicas: 1\tIsr: 1")
+    return "\n".join(lines) + "\n"
+
+
+def _sample_consumer_group_describe(member_ids: tuple[str, ...] = ("rdkafka-member-1", "rdkafka-member-2")) -> str:
+    header = (
+        "GROUP                      TOPIC                        PARTITION  CURRENT-OFFSET  "
+        "LOG-END-OFFSET  LAG  CONSUMER-ID       HOST          CLIENT-ID"
+    )
+    lines = [header]
+    diff_topics = (
+        "shadow-diff-primary",
+        "shadow-diff-candidate",
+        "shadow-diff-write-primary",
+        "shadow-diff-write-candidate",
+    )
+    for topic in diff_topics:
+        for part in range(4):
+            cid = member_ids[part % len(member_ids)]
+            lines.append(
+                f"apisix-shadow-diff-engine  {topic:<28} {part:<10} 10              10              0    {cid:<17} /172.18.0.10  rdkafka"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def test_candidate_admin_naming_matches_glossary() -> None:
+    mod = _load_script_module("verify_multi_replica_naming")
+    assert hasattr(mod, "CANDIDATE_ADMIN")
+    assert not hasattr(mod, "SPRINGBOOT_ADMIN")
+
+
+def test_parse_and_assert_kafka_partition_topology() -> None:
+    mod = _load_script_module("verify_multi_replica_kafka_topology")
+
+    parsed = mod.parse_kafka_topic_partitions(_sample_topics_describe(diff_partitions=4, write_req_partitions=1))
+    summary = mod.assert_kafka_partition_topology(parsed, expected_diff_partitions=4)
+    assert summary == {
+        "shadow-diff-primary": 4,
+        "shadow-diff-candidate": 4,
+        "shadow-diff-write-primary": 4,
+        "shadow-diff-write-candidate": 4,
+        "shadow-diff-write-requests": 1,
+    }
+
+    # Custom expected partition count works
+    parsed_8 = mod.parse_kafka_topic_partitions(_sample_topics_describe(diff_partitions=8, write_req_partitions=1))
+    assert mod.assert_kafka_partition_topology(parsed_8, expected_diff_partitions=8)["shadow-diff-primary"] == 8
+
+    # Wrong diff topic partition count fails
+    bad_diff = mod.parse_kafka_topic_partitions(_sample_topics_describe(diff_partitions=1, write_req_partitions=1))
+    with pytest.raises(AssertionError, match="shadow-diff-primary"):
+        mod.assert_kafka_partition_topology(bad_diff, expected_diff_partitions=4)
+
+    # Wrong write-requests partition count fails
+    bad_write = mod.parse_kafka_topic_partitions(_sample_topics_describe(diff_partitions=4, write_req_partitions=4))
+    with pytest.raises(AssertionError, match="shadow-diff-write-requests"):
+        mod.assert_kafka_partition_topology(bad_write, expected_diff_partitions=4)
+
+    # Missing required topic fails
+    missing = dict(parsed)
+    del missing["shadow-diff-candidate"]
+    with pytest.raises(AssertionError, match="shadow-diff-candidate"):
+        mod.assert_kafka_partition_topology(missing, expected_diff_partitions=4)
+
+
+def test_parse_and_assert_consumer_group_multi_member() -> None:
+    mod = _load_script_module("verify_multi_replica_cg")
+
+    members = mod.parse_consumer_group_members(_sample_consumer_group_describe())
+    summary = mod.assert_consumer_group_multi_member(members, expected_partitions_per_topic=4, min_members=2)
+    assert summary["active_members"] == 2
+    assert summary["total_assigned_partitions"] == 16
+    assert summary["partitions_per_member"] == {"rdkafka-member-1": 8, "rdkafka-member-2": 8}
+
+    # Single active member must fail
+    single_member = mod.parse_consumer_group_members(_sample_consumer_group_describe(("rdkafka-only-1",)))
+    with pytest.raises(AssertionError, match="active diff-engine consumer members"):
+        mod.assert_consumer_group_multi_member(single_member, expected_partitions_per_topic=4, min_members=2)
+
+    # Unassigned partitions ("-") must be ignored and fail completeness check
+    unassigned_text = _sample_consumer_group_describe().replace("rdkafka-member-2", "-")
+    unassigned_members = mod.parse_consumer_group_members(unassigned_text)
+    with pytest.raises(AssertionError, match="active diff-engine consumer members"):
+        mod.assert_consumer_group_multi_member(unassigned_members, expected_partitions_per_topic=4, min_members=2)
+
+
+def test_read_and_assert_multi_instance_verdict_distribution(tmp_path: Path) -> None:
+    mod = _load_script_module("verify_multi_replica_jsonl")
+
+    run_ids = {f"req-{i}" for i in range(10)}
+    f1 = tmp_path / "diff-results-diff-engine-1.jsonl"
+    f2 = tmp_path / "diff-results-diff-engine-2.jsonl"
+
+    # Include a stale ID from an earlier run to verify filtering by expected_request_ids
+    f1.write_text(
+        "\n".join(
+            json.dumps({"request_id": rid, "verdict": "EXACT_MATCH"})
+            for rid in ["stale-old-id", "req-0", "req-1", "req-2", "req-3", "req-4", "req-5"]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    f2.write_text(
+        "\n".join(
+            json.dumps({"request_id": rid, "verdict": "EXACT_MATCH"})
+            for rid in ["req-6", "req-7", "req-8", "req-9"]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    per_instance = mod.read_instance_verdict_ids(tmp_path, ("diff-engine-1", "diff-engine-2"), run_ids)
+    counts = mod.assert_multi_instance_verdict_distribution(per_instance, run_ids, min_active_instances=2)
+    assert counts == {"diff-engine-1": 6, "diff-engine-2": 4}
+
+    # Only one instance emitting verdicts must fail
+    with pytest.raises(AssertionError, match="distinct diff-engine instances"):
+        mod.assert_multi_instance_verdict_distribution(
+            {"diff-engine-1": set(run_ids), "diff-engine-2": set()},
+            run_ids,
+            min_active_instances=2,
+        )
+
+    # Overlapping request_id across instances must fail
+    with pytest.raises(AssertionError, match="Duplicate request_id"):
+        mod.assert_multi_instance_verdict_distribution(
+            {"diff-engine-1": {"req-0", "req-1"}, "diff-engine-2": {"req-1", "req-2"}},
+            {"req-0", "req-1", "req-2"},
+            min_active_instances=2,
+        )
+
+    # Missing request_ids must fail
+    with pytest.raises(AssertionError, match="missing"):
+        mod.assert_multi_instance_verdict_distribution(
+            {"diff-engine-1": {"req-0"}, "diff-engine-2": {"req-1"}},
+            {"req-0", "req-1", "req-2"},
+            min_active_instances=2,
+        )
+
+
 def test_replica_views_consistent_passes_when_identical_and_fails_on_divergence() -> None:
     mod = _load_script_module("verify_multi_replica_slice1")
     st1 = _make_stats(read_exact=200, write_exact=3)
@@ -93,15 +248,15 @@ def test_replica_views_consistent_passes_when_identical_and_fails_on_divergence(
     rep1 = _make_report(st1, [])
     rep2 = _make_report(st2, [])
 
-    mod.assert_replica_views_consistent([st1, st2], [rep1, rep2])
+    mod.assert_replica_views_consistent(mod.ReplicaViews([st1, st2], [rep1, rep2]))
 
     st_diverged = _make_stats(read_exact=199, write_exact=3)
     with pytest.raises(AssertionError, match="stats mismatch"):
-        mod.assert_replica_views_consistent([st1, st_diverged], [rep1, rep2])
+        mod.assert_replica_views_consistent(mod.ReplicaViews([st1, st_diverged], [rep1, rep2]))
 
     rep_diverged = _make_report(st2, [{"request_id": "r-1", "verdict": "BUSINESS_MISMATCH"}])
     with pytest.raises(AssertionError, match="report mismatch"):
-        mod.assert_replica_views_consistent([st1, st2], [rep1, rep_diverged])
+        mod.assert_replica_views_consistent(mod.ReplicaViews([st1, st2], [rep1, rep_diverged]))
 
 
 def test_assert_stats_zeroed_passes_when_all_zero_and_fails_otherwise() -> None:
@@ -109,11 +264,11 @@ def test_assert_stats_zeroed_passes_when_all_zero_and_fails_otherwise() -> None:
     zero_st = _make_stats()
     zero_rep = _make_report(zero_st, [])
 
-    mod.assert_stats_zeroed([zero_st, zero_st], [zero_rep, zero_rep])
+    mod.assert_stats_zeroed(mod.ReplicaViews([zero_st, zero_st], [zero_rep, zero_rep]))
 
     nonzero_st = _make_stats(read_exact=1)
     with pytest.raises(AssertionError, match="not zeroed"):
-        mod.assert_stats_zeroed([zero_st, nonzero_st], [zero_rep, zero_rep])
+        mod.assert_stats_zeroed(mod.ReplicaViews([zero_st, nonzero_st], [zero_rep, zero_rep]))
 
 
 def test_assert_scaling_verdicts_checks_pairing_rate_exact_count_and_zero_duplicates() -> None:
@@ -169,10 +324,8 @@ def test_assert_timeout_isolation_checks_primary_200_single_timeout_uri_and_traf
         req_id="req-timeout-1",
         expected_uri_fragment="/legacy/api/orders/9001",
         expected_traffic_type="read",
-        primary_status=200,
-        primary_elapsed_sec=0.12,
-        replica_stats=[st, st],
-        replica_reports=[rep, rep],
+        primary_probe=mod.PrimaryProbe(status=200, elapsed_sec=0.12),
+        views=mod.ReplicaViews([st, st], [rep, rep]),
         replica_timeout_results=[res_payload, res_payload],
     )
 
@@ -182,10 +335,8 @@ def test_assert_timeout_isolation_checks_primary_200_single_timeout_uri_and_traf
             req_id="req-timeout-1",
             expected_uri_fragment="/legacy/api/orders/9001",
             expected_traffic_type="read",
-            primary_status=200,
-            primary_elapsed_sec=3.2,
-            replica_stats=[st, st],
-            replica_reports=[rep, rep],
+            primary_probe=mod.PrimaryProbe(status=200, elapsed_sec=3.2),
+            views=mod.ReplicaViews([st, st], [rep, rep]),
             replica_timeout_results=[res_payload, res_payload],
         )
 
@@ -198,15 +349,13 @@ def test_assert_timeout_isolation_checks_primary_200_single_timeout_uri_and_traf
             req_id="req-timeout-1",
             expected_uri_fragment="/legacy/api/orders/9001",
             expected_traffic_type="read",
-            primary_status=200,
-            primary_elapsed_sec=0.12,
-            replica_stats=[st_dup, st_dup],
-            replica_reports=[rep_dup, rep_dup],
+            primary_probe=mod.PrimaryProbe(status=200, elapsed_sec=0.12),
+            views=mod.ReplicaViews([st_dup, st_dup], [rep_dup, rep_dup]),
             replica_timeout_results=[res_dup, res_dup],
         )
 
 
-def test_run_multi_replica_verification_end_to_end_via_http_seam(monkeypatch) -> None:
+def test_run_multi_replica_verification_end_to_end_via_http_seam(monkeypatch, tmp_path: Path) -> None:
     mod = _load_script_module("verify_multi_replica_slice3_e2e")
 
     behavior = {"mode": "match"}
@@ -238,18 +387,18 @@ def test_run_multi_replica_verification_end_to_end_via_http_seam(monkeypatch) ->
     def _record_request(uri: str, traffic_type: str) -> str:
         req_counter["n"] += 1
         req_id = f"mr-req-{req_counter['n']}"
-        if behavior["mode"] == "slow":
-            verdict = "SHADOW_MISSING_OR_TIMEOUT"
-        else:
-            verdict = "EXACT_MATCH"
-        verdicts.append(
-            {
-                "request_id": req_id,
-                "uri": uri,
-                "traffic_type": traffic_type,
-                "verdict": verdict,
-            }
-        )
+        verdict = "SHADOW_MISSING_OR_TIMEOUT" if behavior["mode"] == "slow" else "EXACT_MATCH"
+        item = {
+            "request_id": req_id,
+            "uri": uri,
+            "traffic_type": traffic_type,
+            "verdict": verdict,
+        }
+        verdicts.append(item)
+        # Simulate verdicts distributed across both diff-engine instances' JSONL files
+        inst = "diff-engine-1" if req_counter["n"] % 2 == 1 else "diff-engine-2"
+        with (tmp_path / f"diff-results-{inst}.jsonl").open("a", encoding="utf-8") as fp:
+            fp.write(json.dumps(item) + "\n")
         return req_id
 
     def fake_http_json(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, dict, dict]:
@@ -316,9 +465,18 @@ def test_run_multi_replica_verification_end_to_end_via_http_seam(monkeypatch) ->
     monkeypatch.setattr(mod, "http_json", fake_http_json)
     monkeypatch.setattr(mod, "http_raw", fake_http_raw)
     monkeypatch.setattr(mod, "publish_unpaired_primary_event", fake_publish_unpaired)
+    monkeypatch.setattr(mod, "fetch_kafka_topics_describe", lambda **_kw: _sample_topics_describe())
+    monkeypatch.setattr(mod, "fetch_kafka_consumer_group_describe", lambda **_kw: _sample_consumer_group_describe())
+    monkeypatch.setattr(mod, "REPORTS_DIR", tmp_path)
     monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
 
     summary = mod.run_multi_replica_verification(read_json_count=160, read_jsp_count=50, write_chains=1, concurrency=4)
+    assert summary["kafka_topology"]["shadow-diff-primary"] == 4
+    assert summary["kafka_topology"]["shadow-diff-write-requests"] == 1
+    assert summary["consumer_group"]["active_members"] == 2
+    assert summary["per_instance_verdicts"]["diff-engine-1"] > 0
+    assert summary["per_instance_verdicts"]["diff-engine-2"] > 0
+    assert sum(summary["per_instance_verdicts"].values()) == 213
     assert summary["scaling"]["read_sent"] == 210
     assert summary["scaling"]["write_sent"] == 3
     assert summary["scaling"]["read_pairing_rate"] == 1.0
