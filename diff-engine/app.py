@@ -43,16 +43,26 @@ _lock = threading.Lock()
 _stop_event = threading.Event()
 _pending: dict[str, dict[str, Any]] = {}
 _results: list[dict[str, Any]] = []
+
+
+def _empty_verdict_counts() -> dict[str, int]:
+    return {
+        "EXACT_MATCH": 0,
+        "NOISE_ONLY_DIFF": 0,
+        "BUSINESS_MISMATCH": 0,
+        "SHADOW_MISSING_OR_TIMEOUT": 0,
+    }
+
+
 _stats: dict[str, Any] = {
     "total_primary": 0,
     "total_candidate": 0,
     "total_write_primary": 0,
     "total_write_candidate": 0,
-    "verdicts": {
-        "EXACT_MATCH": 0,
-        "NOISE_ONLY_DIFF": 0,
-        "BUSINESS_MISMATCH": 0,
-        "SHADOW_MISSING_OR_TIMEOUT": 0,
+    "verdicts": _empty_verdict_counts(),
+    "verdicts_by_type": {
+        "read": _empty_verdict_counts(),
+        "write": _empty_verdict_counts(),
     },
 }
 
@@ -231,8 +241,13 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
 def _record_result(result: dict[str, Any]) -> None:
     """Persist result in memory, JSONL report, and structured logs."""
     verdict = result["verdict"]
+    traffic_type = result.get("traffic_type", "read")
+    if traffic_type not in ("read", "write"):
+        traffic_type = "read"
     with _lock:
         _stats["verdicts"][verdict] = _stats["verdicts"].get(verdict, 0) + 1
+        type_verdicts = _stats["verdicts_by_type"].setdefault(traffic_type, _empty_verdict_counts())
+        type_verdicts[verdict] = type_verdicts.get(verdict, 0) + 1
         _results.append(result)
         if len(_results) > 2000:
             del _results[: len(_results) - 2000]
@@ -309,7 +324,12 @@ def _handle_kafka_message(topic: str, raw_value: bytes) -> None:
             else:
                 _stats["total_candidate"] += 1
 
-        entry = _pending.setdefault(req_id, {"first_seen": time.time()})
+        entry = _pending.setdefault(
+            req_id,
+            {"first_seen": time.time(), "traffic_type": "write" if is_write_topic else "read"},
+        )
+        if is_write_topic:
+            entry["traffic_type"] = "write"
         entry[role] = payload
         if "primary" in entry and "candidate" in entry:
             completed = _pending.pop(req_id)
@@ -363,9 +383,33 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="APISIX Shadow Diff Engine", lifespan=lifespan)
 
 
+def _build_traffic_summary_locked() -> dict[str, dict[str, Any]]:
+    """Build READ vs WRITE traffic summary while holding _lock."""
+    read_verdicts = dict(_stats["verdicts_by_type"]["read"])
+    write_verdicts = dict(_stats["verdicts_by_type"]["write"])
+    read_pending = sum(1 for entry in _pending.values() if entry.get("traffic_type", "read") == "read")
+    write_pending = sum(1 for entry in _pending.values() if entry.get("traffic_type") == "write")
+    return {
+        "read": {
+            "total_primary": _stats["total_primary"],
+            "total_candidate": _stats["total_candidate"],
+            "total_compared": sum(read_verdicts.values()),
+            "pending_count": read_pending,
+            "verdicts": read_verdicts,
+        },
+        "write": {
+            "total_primary": _stats["total_write_primary"],
+            "total_candidate": _stats["total_write_candidate"],
+            "total_compared": sum(write_verdicts.values()),
+            "pending_count": write_pending,
+            "verdicts": write_verdicts,
+        },
+    }
+
+
 @app.get("/stats")
 async def get_stats() -> dict[str, Any]:
-    """Return aggregated Diff Verdict statistics."""
+    """Return aggregated Diff Verdict statistics separated by READ and WRITE traffic."""
     with _lock:
         return {
             "total_primary": _stats["total_primary"],
@@ -374,15 +418,45 @@ async def get_stats() -> dict[str, Any]:
             "total_write_candidate": _stats["total_write_candidate"],
             "pending_count": len(_pending),
             "verdicts": dict(_stats["verdicts"]),
+            "by_traffic_type": _build_traffic_summary_locked(),
         }
 
 
 @app.get("/results")
-async def get_results(limit: int = 50) -> dict[str, Any]:
-    """Return latest comparison results."""
+async def get_results(
+    limit: int = 50,
+    traffic_type: str | None = None,
+    verdict: str | None = None,
+) -> dict[str, Any]:
+    """Return latest comparison results with optional traffic_type and verdict filters."""
     with _lock:
-        items = _results[-limit:] if limit > 0 else list(_results)
+        items = list(_results)
+    if traffic_type:
+        items = [r for r in items if r.get("traffic_type") == traffic_type]
+    if verdict:
+        items = [r for r in items if r.get("verdict") == verdict]
+    if limit > 0:
+        items = items[-limit:]
     return {"count": len(items), "results": items}
+
+
+@app.get("/report")
+async def get_report(limit: int = 100) -> dict[str, Any]:
+    """Return structured READ/WRITE Diff Verdict summary and mismatch details."""
+    with _lock:
+        summary = _build_traffic_summary_locked()
+        mismatches = [
+            r
+            for r in _results
+            if r.get("verdict") in ("BUSINESS_MISMATCH", "SHADOW_MISSING_OR_TIMEOUT")
+        ]
+    if limit > 0:
+        mismatches = mismatches[-limit:]
+    return {
+        "summary": summary,
+        "mismatch_count": len(mismatches),
+        "mismatches": mismatches,
+    }
 
 
 @app.post("/reset")
@@ -397,6 +471,9 @@ async def reset_state() -> dict[str, str]:
         _stats["total_write_candidate"] = 0
         for k in _stats["verdicts"]:
             _stats["verdicts"][k] = 0
+        for t in ("read", "write"):
+            for k in _stats["verdicts_by_type"][t]:
+                _stats["verdicts_by_type"][t][k] = 0
     if os.path.exists(REPORT_PATH):
         os.remove(REPORT_PATH)
     return {"status": "reset"}
