@@ -12,6 +12,8 @@
 
 ## 快速啟動與驗證
 
+> 完整的 PoC 執行步驟、Read / Write 分段驗測 SOP、手動 `curl` 範例、Stage 4 `--mode live` 切換／復原流程與排查指南，請參閱 [docs/verification-guide.md](docs/verification-guide.md)。
+
 ```bash
 # 1. 啟動所有容器
 docker compose up -d --build
