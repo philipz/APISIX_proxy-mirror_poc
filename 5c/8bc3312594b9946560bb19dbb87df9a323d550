@@ -1,0 +1,24 @@
+.scratch/write-consistency-diff/issues/01-apisix-write-recording.md
+  h_1b119f25eaf333 1-11
+.scratch/write-consistency-diff/issues/02-shadow-db-and-minimal-replay-worker.md
+  h_1b119f25eaf333 1-12
+.scratch/write-consistency-diff/issues/03-id-mapping-and-state-chain.md
+  h_1b119f25eaf333 1-11
+.scratch/write-consistency-diff/issues/04-side-effect-mock-and-diff.md
+  h_1b119f25eaf333 1-11
+.scratch/write-consistency-diff/issues/05-write-metrics-and-e2e-regression.md
+  h_1b119f25eaf333 1-11
+.scratch/write-consistency-diff/issues/06-canary-write-cutover-and-rollback.md
+  h_1b119f25eaf333 1-12
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5c8bc3312594b9946560bb19dbb87df9a323d550",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
