@@ -66,9 +66,6 @@ def _resolve_report_path() -> tuple[str, str]:
     base_path = raw_report_path if raw_report_path is not None else _DEFAULT_REPORT_PATH
     backend = os.getenv("STATE_STORE_BACKEND", "memory").strip().lower()
 
-    if "{instance_id}" in base_path:
-        return instance_id, base_path.format(instance_id=instance_id)
-
     # Separate JSONL files per instance whenever an explicit instance ID is provided,
     # when running in shared Redis mode, or when using the default report path.
     if explicit_instance or backend == "redis" or raw_report_path is None:

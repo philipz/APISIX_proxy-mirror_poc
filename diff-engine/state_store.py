@@ -80,6 +80,23 @@ def _normalize_traffic_type(traffic_type: str | None) -> str:
     return traffic_type if traffic_type in TRAFFIC_TYPES else TRAFFIC_TYPE_READ
 
 
+def _filter_and_limit_results(
+    items: list[dict[str, Any]],
+    limit: int,
+    traffic_type: str | None = None,
+    verdict: str | None = None,
+) -> list[dict[str, Any]]:
+    """Filter comparison results by traffic_type/verdict and keep the latest limit items."""
+    filtered = items
+    if traffic_type:
+        filtered = [r for r in filtered if r.get("traffic_type") == traffic_type]
+    if verdict:
+        filtered = [r for r in filtered if r.get("verdict") == verdict]
+    if limit > 0:
+        filtered = filtered[-limit:]
+    return filtered
+
+
 class DiffStateStore(ABC):
     """Unified state storage interface for Diff Engine pairing, stats, and results."""
 
@@ -287,13 +304,7 @@ class InMemoryStateStore(DiffStateStore):
     ) -> list[dict[str, Any]]:
         with self._lock:
             items = list(self._results)
-        if traffic_type:
-            items = [r for r in items if r.get("traffic_type") == traffic_type]
-        if verdict:
-            items = [r for r in items if r.get("verdict") == verdict]
-        if limit > 0:
-            items = items[-limit:]
-        return items
+        return _filter_and_limit_results(items, limit, traffic_type, verdict)
 
     def get_report(self, limit: int = 100) -> dict[str, Any]:
         with self._lock:
@@ -373,15 +384,21 @@ def create_redis_client_from_env() -> Any:
         raw_nodes = os.getenv("REDIS_SENTINEL_NODES", "")
         sentinels = _parse_host_port_list(raw_nodes, "REDIS_SENTINEL_NODES")
         master_name = os.getenv("REDIS_SENTINEL_MASTER", "mymaster").strip()
+        sentinel_password = os.getenv("REDIS_SENTINEL_PASSWORD") or None
         sentinel_kwargs: dict[str, Any] = {}
+        if sentinel_password is not None:
+            sentinel_kwargs["password"] = sentinel_password
         master_kwargs: dict[str, Any] = {
             "db": db,
             "decode_responses": True,
         }
         if password is not None:
-            sentinel_kwargs["password"] = password
             master_kwargs["password"] = password
-        sentinel = Sentinel(sentinels, **sentinel_kwargs)
+        sentinel = Sentinel(
+            sentinels,
+            sentinel_kwargs=sentinel_kwargs or None,
+            **master_kwargs,
+        )
         return sentinel.master_for(master_name, **master_kwargs)
 
     raise ValueError(
@@ -458,6 +475,8 @@ class RedisStateStore(DiffStateStore):
         )
 
         if opposite_raw is None:
+            if normalized_type == TRAFFIC_TYPE_WRITE:
+                self._client.srem(KEY_PENDING_TYPE_READ, req_id)
             return None
 
         self._client.srem(KEY_PENDING_TYPE_READ, req_id)
@@ -477,20 +496,20 @@ class RedisStateStore(DiffStateStore):
         del now, ttl_seconds, batch_size
         return []
 
+    def _rpush_bounded(self, key: str, serialized: str) -> None:
+        self._client.rpush(key, serialized)
+        if self._max_results > 0:
+            self._client.ltrim(key, -self._max_results, -1)
+
     def record_result(self, result: dict[str, Any]) -> None:
         verdict = result["verdict"]
         traffic_type = _normalize_traffic_type(result.get("traffic_type"))
         payload_json = json.dumps(result, ensure_ascii=False)
 
         self._client.hincrby(KEY_STATS, f"verdict:{traffic_type}:{verdict}", 1)
-        self._client.rpush(KEY_RESULTS, payload_json)
-        if self._max_results > 0:
-            self._client.ltrim(KEY_RESULTS, -self._max_results, -1)
-
+        self._rpush_bounded(KEY_RESULTS, payload_json)
         if verdict in MISMATCH_VERDICTS:
-            self._client.rpush(KEY_MISMATCHES, payload_json)
-            if self._max_results > 0:
-                self._client.ltrim(KEY_MISMATCHES, -self._max_results, -1)
+            self._rpush_bounded(KEY_MISMATCHES, payload_json)
 
     def _read_stats_snapshot(self) -> tuple[dict[str, int], dict[str, dict[str, Any]], int]:
         raw_stats = self._client.hgetall(KEY_STATS)
@@ -556,13 +575,7 @@ class RedisStateStore(DiffStateStore):
 
         raw_items = self._client.lrange(KEY_RESULTS, 0, -1)
         items = [self._decode_json_item(item) for item in raw_items]
-        if traffic_type:
-            items = [r for r in items if r.get("traffic_type") == traffic_type]
-        if verdict:
-            items = [r for r in items if r.get("verdict") == verdict]
-        if limit > 0:
-            items = items[-limit:]
-        return items
+        return _filter_and_limit_results(items, limit, traffic_type, verdict)
 
     def get_report(self, limit: int = 100) -> dict[str, Any]:
         _, summary, _ = self._read_stats_snapshot()
