@@ -1,0 +1,24 @@
+docker-compose.yml
+  h_1b119f25eaf333 103
+mock-legacy-jsp/app.py
+  h_1b119f25eaf333 222,235
+mock-springboot/app.py
+  h_1b119f25eaf333 326,344
+scripts/verify_id_mapping_chain.py
+  h_1b119f25eaf333 19
+tests/test_ticket_03_id_mapping.py
+  h_1b119f25eaf333 72,79
+write-replay-worker/worker.py
+  h_1b119f25eaf333 173-177
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b51ba1c97fb2671144ab1577f2e13829b3e24dec",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
