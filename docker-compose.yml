@@ -53,15 +53,32 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+    environment:
+      DIFF_TOPIC_PARTITIONS: "${DIFF_TOPIC_PARTITIONS:-4}"
     command:
       - /bin/sh
       - -c
       - |
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-primary --partitions 1 --replication-factor 1
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-candidate --partitions 1 --replication-factor 1
+        PARTITIONS="$${DIFF_TOPIC_PARTITIONS:-4}"
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-primary --partitions "$${PARTITIONS}" --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-candidate --partitions "$${PARTITIONS}" --replication-factor 1
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-write-requests --partitions 1 --replication-factor 1
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-write-primary --partitions 1 --replication-factor 1
-        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-write-candidate --partitions 1 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-write-primary --partitions "$${PARTITIONS}" --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic shadow-diff-write-candidate --partitions "$${PARTITIONS}" --replication-factor 1
+    networks:
+      - poc-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: poc-redis
+    ports:
+      - "16379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
     networks:
       - poc-net
 
@@ -138,28 +155,51 @@ services:
     networks:
       - poc-net
 
-  diff-engine:
+  diff-engine: &diff-engine-base
     build: ./diff-engine
+    image: poc-diff-engine:latest
     container_name: poc-diff-engine
     ports:
       - "18083:8080"
-    environment:
+    environment: &diff-engine-env
       KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_GROUP_ID: "apisix-shadow-diff-engine"
       PRIMARY_TOPIC: "shadow-diff-primary"
       CANDIDATE_TOPIC: "shadow-diff-candidate"
       WRITE_PRIMARY_TOPIC: "shadow-diff-write-primary"
       WRITE_CANDIDATE_TOPIC: "shadow-diff-write-candidate"
       JOIN_TTL_SECONDS: "15"
+      STATE_STORE_BACKEND: "redis"
+      REDIS_MODE: "standalone"
+      REDIS_URL: "redis://redis:6379/0"
+      DIFF_ENGINE_INSTANCE_ID: "diff-engine-1"
       REPORT_PATH: "/app/reports/diff-results.jsonl"
     volumes:
       - ./reports:/app/reports
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/stats', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     depends_on:
+      redis:
+        condition: service_healthy
       kafka:
         condition: service_healthy
       kafka-init:
         condition: service_completed_successfully
     networks:
       - poc-net
+
+  diff-engine-2:
+    <<: *diff-engine-base
+    container_name: poc-diff-engine-2
+    ports:
+      - "18085:8080"
+    environment:
+      <<: *diff-engine-env
+      DIFF_ENGINE_INSTANCE_ID: "diff-engine-2"
 
 volumes:
   primary_db_data:

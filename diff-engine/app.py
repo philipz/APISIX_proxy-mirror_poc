@@ -42,6 +42,7 @@ logging.basicConfig(
 logger = logging.getLogger("diff-engine")
 
 BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
+KAFKA_GROUP_ID = os.getenv("KAFKA_GROUP_ID", "apisix-shadow-diff-engine")
 PRIMARY_TOPIC = os.getenv("PRIMARY_TOPIC", "shadow-diff-primary")
 CANDIDATE_TOPIC = os.getenv("CANDIDATE_TOPIC", "shadow-diff-candidate")
 WRITE_PRIMARY_TOPIC = os.getenv("WRITE_PRIMARY_TOPIC", "shadow-diff-write-primary")
@@ -368,7 +369,7 @@ def _consumer_loop() -> None:
     """Background loop consuming both Primary and Candidate Kafka topics."""
     conf = {
         "bootstrap.servers": BOOTSTRAP_SERVERS,
-        "group.id": "apisix-shadow-diff-engine",
+        "group.id": KAFKA_GROUP_ID,
         "auto.offset.reset": "earliest",
         "allow.auto.create.topics": True,
         "topic.metadata.refresh.interval.ms": 5000,
