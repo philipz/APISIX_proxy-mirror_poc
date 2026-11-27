@@ -1,0 +1,18 @@
+mock-side-effects/app.py
+  h_1b119f25eaf333 3,12,14,22-27,29-35,56,67
+mock-springboot/app.py
+  h_1b119f25eaf333 310-312,317-321,338
+tests/test_ticket_04_side_effects.py
+  h_1b119f25eaf333 146,257-289
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6a20ccdbade0932ee8872e643e4704c6c2cdcb97",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
