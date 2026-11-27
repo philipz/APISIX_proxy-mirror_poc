@@ -1,0 +1,20 @@
+diff-engine/app.py
+  h_1b119f25eaf333 46-56,62-65,244-246,249-250,327-332,386-409,412,421,426-431,433-439,443-461,474-476
+mock-springboot/app.py
+  h_1b119f25eaf333 39,106-109,125,143
+scripts/verify_write_e2e_regression.py
+  h_1b119f25eaf333 1-307
+tests/test_ticket_05_write_metrics_e2e.py
+  h_1b119f25eaf333 1-420
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "648b9cad2b9a6ab08c626a41188dac094f62efe4",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
