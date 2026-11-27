@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 import json
 import logging
 import os
+from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any
@@ -12,6 +14,24 @@ from bs4 import BeautifulSoup
 from confluent_kafka import Consumer, KafkaError
 from deepdiff import DeepDiff
 from fastapi import FastAPI
+
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
+
+from state_store import (  # noqa: E402
+    DiffStateStore,
+    MISMATCH_VERDICTS,
+    TRAFFIC_TYPES,
+    TRAFFIC_TYPE_READ,
+    TRAFFIC_TYPE_WRITE,
+    VERDICTS,
+    VERDICT_BUSINESS_MISMATCH,
+    VERDICT_EXACT_MATCH,
+    VERDICT_NOISE_ONLY_DIFF,
+    VERDICT_SHADOW_MISSING,
+    create_state_store,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,40 +59,9 @@ NOISE_FIELDS = {
 }
 MAPPED_ID_FIELDS = {"orderId", "order_id", "id"}
 
-TRAFFIC_TYPE_READ = "read"
-TRAFFIC_TYPE_WRITE = "write"
-TRAFFIC_TYPES = (TRAFFIC_TYPE_READ, TRAFFIC_TYPE_WRITE)
-
-VERDICT_EXACT_MATCH = "EXACT_MATCH"
-VERDICT_NOISE_ONLY_DIFF = "NOISE_ONLY_DIFF"
-VERDICT_BUSINESS_MISMATCH = "BUSINESS_MISMATCH"
-VERDICT_SHADOW_MISSING = "SHADOW_MISSING_OR_TIMEOUT"
-VERDICTS = (
-    VERDICT_EXACT_MATCH,
-    VERDICT_NOISE_ONLY_DIFF,
-    VERDICT_BUSINESS_MISMATCH,
-    VERDICT_SHADOW_MISSING,
-)
-MISMATCH_VERDICTS = (VERDICT_BUSINESS_MISMATCH, VERDICT_SHADOW_MISSING)
-
-_lock = threading.Lock()
+_report_lock = threading.Lock()
 _stop_event = threading.Event()
-_pending: dict[str, dict[str, Any]] = {}
-_results: list[dict[str, Any]] = []
-
-
-def _empty_verdict_counts() -> dict[str, int]:
-    return {verdict: 0 for verdict in VERDICTS}
-
-
-_stats: dict[str, Any] = {
-    "total_primary": 0,
-    "total_candidate": 0,
-    "total_write_primary": 0,
-    "total_write_candidate": 0,
-    "verdicts": _empty_verdict_counts(),
-    "verdicts_by_type": {traffic_type: _empty_verdict_counts() for traffic_type in TRAFFIC_TYPES},
-}
+state_store: DiffStateStore = create_state_store()
 
 
 def _strip_noise(data: Any) -> Any:
@@ -247,19 +236,12 @@ def _compare_pair(req_id: str, primary_msg: dict, candidate_msg: dict) -> dict[s
 
 
 def _record_result(result: dict[str, Any]) -> None:
-    """Persist result in memory, JSONL report, and structured logs."""
+    """Persist result in the state store, JSONL report, and structured logs."""
     verdict = result["verdict"]
-    traffic_type = result.get("traffic_type", TRAFFIC_TYPE_READ)
-    if traffic_type not in TRAFFIC_TYPES:
-        traffic_type = TRAFFIC_TYPE_READ
+    state_store.record_result(result)
+
     report_dir = os.path.dirname(REPORT_PATH)
-    with _lock:
-        _stats["verdicts"][verdict] = _stats["verdicts"].get(verdict, 0) + 1
-        type_verdicts = _stats["verdicts_by_type"].setdefault(traffic_type, _empty_verdict_counts())
-        type_verdicts[verdict] = type_verdicts.get(verdict, 0) + 1
-        _results.append(result)
-        if len(_results) > 2000:
-            del _results[: len(_results) - 2000]
+    with _report_lock:
         if report_dir:
             os.makedirs(report_dir, exist_ok=True)
         with open(REPORT_PATH, "a", encoding="utf-8") as fp:
@@ -274,13 +256,10 @@ def _record_result(result: dict[str, Any]) -> None:
 def _flush_expired_pending() -> None:
     """Emit SHADOW_MISSING_OR_TIMEOUT for entries exceeding the join TTL."""
     now = time.time()
-    expired: list[tuple[str, dict[str, Any]]] = []
-    with _lock:
-        for req_id, entry in list(_pending.items()):
-            if now - entry["first_seen"] >= JOIN_TTL_SECONDS:
-                expired.append((req_id, _pending.pop(req_id)))
+    expired = state_store.claim_expired(now=now, ttl_seconds=JOIN_TTL_SECONDS)
 
-    for req_id, entry in expired:
+    for entry in expired:
+        req_id = entry["request_id"]
         primary_msg = entry.get("primary") or {}
         candidate_msg = entry.get("candidate") or {}
         msg_for_meta = primary_msg if primary_msg else candidate_msg
@@ -298,7 +277,11 @@ def _flush_expired_pending() -> None:
                 "uri": uri,
                 "traffic_type": traffic_type,
                 "verdict": VERDICT_SHADOW_MISSING,
-                "reason": "candidate_missing_within_ttl" if "primary" in entry else "primary_missing_within_ttl",
+                "reason": (
+                    "candidate_missing_within_ttl"
+                    if entry.get("primary") is not None
+                    else "primary_missing_within_ttl"
+                ),
                 "timestamp": now,
             }
         )
@@ -319,37 +302,19 @@ def _handle_kafka_message(topic: str, raw_value: bytes) -> None:
         return
 
     is_write_topic = topic in (WRITE_PRIMARY_TOPIC, WRITE_CANDIDATE_TOPIC) or payload.get("event_type") == "write_replay"
+    traffic_type = TRAFFIC_TYPE_WRITE if is_write_topic else TRAFFIC_TYPE_READ
     role = payload.get("role")
     if role not in ("primary", "candidate"):
         role = "primary" if topic in (PRIMARY_TOPIC, WRITE_PRIMARY_TOPIC) else "candidate"
 
-    pair: tuple[dict, dict] | None = None
-    with _lock:
-        if is_write_topic:
-            if role == "primary":
-                _stats["total_write_primary"] += 1
-            else:
-                _stats["total_write_candidate"] += 1
-        else:
-            if role == "primary":
-                _stats["total_primary"] += 1
-            else:
-                _stats["total_candidate"] += 1
-
-        entry = _pending.setdefault(
-            req_id,
-            {
-                "first_seen": time.time(),
-                "traffic_type": TRAFFIC_TYPE_WRITE if is_write_topic else TRAFFIC_TYPE_READ,
-            },
-        )
-        if is_write_topic:
-            entry["traffic_type"] = TRAFFIC_TYPE_WRITE
-        entry[role] = payload
-        if "primary" in entry and "candidate" in entry:
-            completed = _pending.pop(req_id)
-            pair = (completed["primary"], completed["candidate"])
-
+    pair = state_store.upsert_and_pair(
+        req_id=req_id,
+        role=role,
+        traffic_type=traffic_type,
+        payload=payload,
+        now=time.time(),
+        ttl_seconds=JOIN_TTL_SECONDS,
+    )
     if pair is not None:
         result = _compare_pair(req_id, pair[0], pair[1])
         _record_result(result)
@@ -375,13 +340,17 @@ def _consumer_loop() -> None:
             _flush_expired_pending()
             if msg is None:
                 continue
-            if msg.error():
-                if msg.error().code() == KafkaError.UNKNOWN_TOPIC_OR_PART:
+            err = msg.error()
+            if err is not None:
+                if err.code() == KafkaError.UNKNOWN_TOPIC_OR_PART:
                     time.sleep(0.5)
                     continue
-                logger.error("Kafka consumer error: %s", msg.error())
+                logger.error("Kafka consumer error: %s", err)
                 continue
-            _handle_kafka_message(msg.topic(), msg.value())
+            topic = msg.topic()
+            raw_value = msg.value()
+            if topic is not None and raw_value is not None:
+                _handle_kafka_message(topic, raw_value)
     finally:
         consumer.close()
 
@@ -398,50 +367,10 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="APISIX Shadow Diff Engine", lifespan=lifespan)
 
 
-def _summarize_traffic_type_locked(
-    traffic_type: str, primary_key: str, candidate_key: str
-) -> dict[str, Any]:
-    """Build summary metrics for a single traffic type while holding _lock."""
-    verdicts = dict(_stats["verdicts_by_type"][traffic_type])
-    pending_count = sum(
-        1
-        for entry in _pending.values()
-        if entry.get("traffic_type", TRAFFIC_TYPE_READ) == traffic_type
-    )
-    return {
-        "total_primary": _stats[primary_key],
-        "total_candidate": _stats[candidate_key],
-        "total_compared": sum(verdicts.values()),
-        "pending_count": pending_count,
-        "verdicts": verdicts,
-    }
-
-
-def _build_traffic_summary_locked() -> dict[str, dict[str, Any]]:
-    """Build READ vs WRITE traffic summary while holding _lock."""
-    return {
-        TRAFFIC_TYPE_READ: _summarize_traffic_type_locked(
-            TRAFFIC_TYPE_READ, "total_primary", "total_candidate"
-        ),
-        TRAFFIC_TYPE_WRITE: _summarize_traffic_type_locked(
-            TRAFFIC_TYPE_WRITE, "total_write_primary", "total_write_candidate"
-        ),
-    }
-
-
 @app.get("/stats")
 async def get_stats() -> dict[str, Any]:
     """Return aggregated Diff Verdict statistics separated by READ and WRITE traffic."""
-    with _lock:
-        return {
-            "total_primary": _stats["total_primary"],
-            "total_candidate": _stats["total_candidate"],
-            "total_write_primary": _stats["total_write_primary"],
-            "total_write_candidate": _stats["total_write_candidate"],
-            "pending_count": len(_pending),
-            "verdicts": dict(_stats["verdicts"]),
-            "by_traffic_type": _build_traffic_summary_locked(),
-        }
+    return state_store.get_stats()
 
 
 @app.get("/results")
@@ -451,51 +380,21 @@ async def get_results(
     verdict: str | None = None,
 ) -> dict[str, Any]:
     """Return latest comparison results with optional traffic_type and verdict filters."""
-    with _lock:
-        items = list(_results)
-    if traffic_type:
-        items = [r for r in items if r.get("traffic_type") == traffic_type]
-    if verdict:
-        items = [r for r in items if r.get("verdict") == verdict]
-    if limit > 0:
-        items = items[-limit:]
+    items = state_store.get_results(limit=limit, traffic_type=traffic_type, verdict=verdict)
     return {"count": len(items), "results": items}
 
 
 @app.get("/report")
 async def get_report(limit: int = 100) -> dict[str, Any]:
     """Return structured READ/WRITE Diff Verdict summary and mismatch details."""
-    with _lock:
-        summary = _build_traffic_summary_locked()
-        mismatches = [
-            r
-            for r in _results
-            if r.get("verdict") in MISMATCH_VERDICTS
-        ]
-    if limit > 0:
-        mismatches = mismatches[-limit:]
-    return {
-        "summary": summary,
-        "mismatch_count": len(mismatches),
-        "mismatches": mismatches,
-    }
+    return state_store.get_report(limit=limit)
 
 
 @app.post("/reset")
 async def reset_state() -> dict[str, str]:
-    """Reset in-memory stats and truncate JSONL report file."""
-    with _lock:
-        _pending.clear()
-        _results.clear()
-        _stats["total_primary"] = 0
-        _stats["total_candidate"] = 0
-        _stats["total_write_primary"] = 0
-        _stats["total_write_candidate"] = 0
-        for k in _stats["verdicts"]:
-            _stats["verdicts"][k] = 0
-        for t in TRAFFIC_TYPES:
-            for k in _stats["verdicts_by_type"][t]:
-                _stats["verdicts_by_type"][t][k] = 0
+    """Reset state store and truncate local JSONL report file."""
+    state_store.reset()
+    with _report_lock:
         if os.path.exists(REPORT_PATH):
             os.remove(REPORT_PATH)
     return {"status": "reset"}
