@@ -1,0 +1,18 @@
+diff-engine/app.py
+  h_1b119f25eaf333 42-57,65,74,167,174,198,227,230,233,252-255,263-266,268,288-294,299-300,341-344,347,401-419,423-428,473,496,499-500
+scripts/verify_write_e2e_regression.py
+  h_1b119f25eaf333 63-70,81,93,192-211,226-227,229,234-235,237-238,243-244,246-247
+tests/test_ticket_05_write_metrics_e2e.py
+  h_1b119f25eaf333 421-452
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e04d76160089d727f74ddbda8bebd0e826c94b86",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
