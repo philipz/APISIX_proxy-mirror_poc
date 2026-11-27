@@ -1,0 +1,36 @@
+diff-engine/app.py
+  h_1b119f25eaf333 38,191-192,200-202
+docker-compose.yml
+  h_1b119f25eaf333 68-75,83,86-88,99-101,104-106,119,136-137
+mock-legacy-jsp/app.py
+  h_1b119f25eaf333 11,195-232,240,262,275
+mock-legacy-jsp/requirements.txt
+  h_1b119f25eaf333 3
+mock-side-effects/Dockerfile
+  h_1b119f25eaf333 1-10
+mock-side-effects/app.py
+  h_1b119f25eaf333 1-127
+mock-side-effects/requirements.txt
+  h_1b119f25eaf333 1-2
+mock-springboot/app.py
+  h_1b119f25eaf333 13,39,41,140,142,150-159,173,300-357,370,398,416
+mock-springboot/requirements.txt
+  h_1b119f25eaf333 4
+scripts/verify_side_effects.py
+  h_1b119f25eaf333 1-150
+tests/test_ticket_04_side_effects.py
+  h_1b119f25eaf333 1-257
+write-replay-worker/worker.py
+  h_1b119f25eaf333 26,193-194,203-204,259-282,346,355,363
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "78bab6433e793541b971f696d9e4bee6ce830531",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
