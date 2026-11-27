@@ -15,21 +15,28 @@ flowchart LR
     subgraph APISIX["Apache APISIX Standalone (9080)"]
         direction TB
         R1["路由 1 & 4: Primary 唯讀查詢<br/>request-id → proxy-rewrite → proxy-mirror → kafka-logger"]
-        R2["路由 2: Write 安全路由 (POST/PUT/DELETE)<br/>僅 request-id，不掛載 proxy-mirror"]
+        R2["路由 2: Write 安全路由 (POST/PUT/DELETE)<br/>request-id → proxy-rewrite → kafka-logger<br/>(嚴禁掛載 proxy-mirror)"]
         R3["路由 3 & 5: /_shadow/* 內部迴圈採集<br/>ip-restriction (127.0.0.1) → proxy-rewrite → kafka-logger"]
         R1 -.->|"Shadow Request<br/>http://127.0.0.1:9080/_shadow/*"| R3
     end
 
-    R1 -->|"同步主請求"| JSP["mock-legacy-jsp (Primary)"]
+    R1 -->|"同步主請求"| JSP["mock-legacy-jsp (Primary)<br/>Primary DB"]
     R2 -->|"同步寫入請求"| JSP
-    R3 -->|"非同步唯讀鏡像 (/api/v1/*)"| SB["mock-springboot (Candidate)"]
+    R3 -->|"非同步唯讀鏡像 (/api/v1/*)"| SB["mock-springboot (Candidate)<br/>Shadow DB"]
 
     R1 -->|"role: primary"| K1[("Kafka 3.9.2<br/>shadow-diff-primary")]
     R3 -->|"role: candidate"| K2[("Kafka 3.9.2<br/>shadow-diff-candidate")]
+    R2 -->|"非同步錄製"| K3[("Kafka 3.9.2<br/>shadow-diff-write-requests (1 partition)")]
 
-    K1 --> DE["diff-engine (18083)<br/>TTL Join + Normalizer + DeepDiff"]
+    K3 --> WRW["write-replay-worker<br/>保序重播 + ID Mapping + 雙端 DB/SE 擷取"]
+    WRW -->|"隔離重播 (/api/v1/*)"| SB
+    JSP -.-> SE["mock-side-effects (18084)"]
+    SB -.-> SE
+    WRW -->|"shadow-diff-write-primary /<br/>shadow-diff-write-candidate"| DE
+
+    K1 --> DE["diff-engine (18083)<br/>TTL Join + Normalizer + 3D DeepDiff"]
     K2 --> DE
-    DE --> Report["reports/diff-results.jsonl<br/>GET /stats & GET /results"]
+    DE --> Report["reports/diff-results.jsonl<br/>GET /stats, /results & /report"]
 ```
 
 ### 1.2 單筆唯讀請求時序（Sequence）
@@ -75,8 +82,8 @@ sequenceDiagram
 2. **外掛執行優先級調整（`_meta.priority`）**：
    - APISIX 預設優先級為 `request-id` (11010) > `proxy-mirror` (1010) > `proxy-rewrite` (1008)。
    - 主路由透過 `proxy-rewrite` 強制將 `Accept-Encoding` 設為 `identity`，避免上游回傳 gzip 壓縮內容干擾比對；因此必須在 `proxy-mirror` 顯式設定 `_meta.priority: 1000`，確保先完成請求標頭正規化再複製鏡像。
-3. **寫入護欄與內部路由鎖定**：
-   - `POST`、`PUT`、`DELETE` 請求由獨立的 `order-write-primary-only` 路由承接，**不掛載 `proxy-mirror`**，從閘道層杜絕雙重寫入。
+3. **寫入護欄與非同步錄製**：
+   - `POST`、`PUT`、`DELETE` 請求由獨立的 `order-write-primary-only` 路由承接，**嚴禁掛載 `proxy-mirror`**，從閘道層杜絕線上雙重寫入；改以 `kafka-logger` 非同步錄製請求內容與 **Primary** 回應至單一 Partition 主題 `shadow-diff-write-requests`，交由 `write-replay-worker` 於隔離環境保序重播。
    - `/_shadow/*` 路由掛載 `ip-restriction`（僅允許 `127.0.0.1`），防止外部直接呼叫影子路徑。
 4. **超時與背壓隔離**：
    - [conf/config.yaml](conf/config.yaml) 將 `proxy-mirror.timeout` 收緊為 `connect: 500ms`、`read: 2000ms`、`send: 500ms`，即使 **Candidate** 延遲 5 秒或回傳 HTTP 500，**Primary** 仍可於毫秒級正常回應。
@@ -96,6 +103,9 @@ sequenceDiagram
    - `EXACT_MATCH`：HTTP 狀態碼與所有業務欄位完全一致。
    - `NOISE_ONLY_DIFF`：僅在數值型態/格式（如 `1000` vs `"1000.00"`）或動態雜訊存在可接受差異。
    - `BUSINESS_MISMATCH`：狀態碼不符或核心業務欄位值/結構差異，精確記錄差異路徑並寫入 `reports/diff-results.jsonl`。
+4. **Write 非同步重播與三維度一致性比對**：
+   - `write-replay-worker`（[write-replay-worker/worker.py](write-replay-worker/worker.py)）依序消費 `shadow-diff-write-requests`，持久化維護 `primary_id ↔ candidate_id` 映射表（`id_mapping.db`）以改寫後續 `PUT`/`DELETE` 路徑與內文主鍵，重播至隔離的 **Candidate** 並擷取 [mock-side-effects](mock-side-effects/app.py) 記錄的外部副作用 Payload，同時查詢 **Primary** DB 與 Shadow DB 資料列，送往 `shadow-diff-write-primary` / `shadow-diff-write-candidate`。
+   - `diff-engine` 針對 Write 事件執行三維度比對（`http`、`db`、`side_effects`），自動剔除時間戳雜訊與正規化映射主鍵差異，並透過 `/stats`、`by_traffic_type`、`/results` 與 `/report` 分別輸出 Read 與 Write 指標。
 
 ---
 

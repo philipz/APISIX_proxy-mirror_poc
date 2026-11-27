@@ -78,8 +78,8 @@
 
 ### 實作待辦清單（To-Do Checklist）
 
-- [ ] **基礎設施與 Kafka**：補齊 **Primary** DB 與 Shadow DB 測試執行環境；建立 `shadow-diff-write-requests`（`partitions = 1`）、`shadow-diff-write-primary`、`shadow-diff-write-candidate` 主題；設定外部依賴 Mock／WireMock 服務。
-- [ ] **APISIX 路由調整**：確認 `order-write-primary-only` 不掛載 `proxy-mirror`，補掛 `kafka-logger` 錄製請求與 **Primary** 回應；準備 Stage 4 `traffic-split` 灰階切流組態範本。
-- [ ] **Write Replay Worker**：實作保序 Kafka 消費、`primary_id ↔ candidate_id` 映射與改寫、隔離 **Candidate** 重播、Mock Side-Effect Payload 擷取，以及重播後主動查詢雙端 DB Record 送交比對主題。
-- [ ] **比對引擎擴充**：支援 Write 事件的三維度 Diff（HTTP + DB State + Side-Effect）、時間戳與主鍵雜訊正規化，以及讀／寫分開統計。
-- [ ] **驗證劇本**：撰寫 Baseline 快照重置腳本與 `POST → PUT → DELETE` 端到端回歸測試，確認零 `BUSINESS_MISMATCH` 後整合更新至專案架構文件。
+- [x] **基礎設施與 Kafka**：補齊 **Primary** DB 與 Shadow DB 測試執行環境；建立 `shadow-diff-write-requests`（`partitions = 1`）、`shadow-diff-write-primary`、`shadow-diff-write-candidate` 主題；設定外部依賴 Mock／WireMock 服務（[docker-compose.yml](docker-compose.yml)、[mock-side-effects/app.py](mock-side-effects/app.py)）。
+- [x] **APISIX 路由調整**：確認 `order-write-primary-only` 不掛載 `proxy-mirror`，補掛 `kafka-logger` 錄製請求與 **Primary** 回應（[conf/apisix.yaml](conf/apisix.yaml)）；準備 Stage 4 `traffic-split` 灰階切流組態範本與操作工具（[conf/apisix-stage4-canary.yaml](conf/apisix-stage4-canary.yaml)、[scripts/canary_traffic_split.py](scripts/canary_traffic_split.py)）。
+- [x] **Write Replay Worker**：實作保序 Kafka 消費、`primary_id ↔ candidate_id` 映射與改寫、隔離 **Candidate** 重播、Mock Side-Effect Payload 擷取，以及重播後主動查詢雙端 DB Record 送交比對主題（[write-replay-worker/worker.py](write-replay-worker/worker.py)）。
+- [x] **比對引擎擴充**：支援 Write 事件的三維度 Diff（HTTP + DB State + Side-Effect）、時間戳與主鍵雜訊正規化，以及讀／寫分開統計（[diff-engine/app.py](diff-engine/app.py)）。
+- [x] **驗證劇本**：撰寫 Baseline 快照重置腳本與 `POST → PUT → DELETE` 端到端回歸測試（[scripts/init_shadow_db.py](scripts/init_shadow_db.py)、[scripts/verify_write_e2e_regression.py](scripts/verify_write_e2e_regression.py)、[scripts/verify_canary_cutover_rollback.py](scripts/verify_canary_cutover_rollback.py)、`tests/test_ticket_01..06_*.py`），確認零 `BUSINESS_MISMATCH` 後整合更新至專案架構文件（[arch.md](arch.md)、[README.md](README.md)）。
