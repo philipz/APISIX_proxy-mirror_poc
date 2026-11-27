@@ -47,6 +47,9 @@ CANDIDATE_TOPIC = os.getenv("CANDIDATE_TOPIC", "shadow-diff-candidate")
 WRITE_PRIMARY_TOPIC = os.getenv("WRITE_PRIMARY_TOPIC", "shadow-diff-write-primary")
 WRITE_CANDIDATE_TOPIC = os.getenv("WRITE_CANDIDATE_TOPIC", "shadow-diff-write-candidate")
 JOIN_TTL_SECONDS = float(os.getenv("JOIN_TTL_SECONDS", "15"))
+TIMEOUT_SWEEP_INTERVAL_SECONDS = max(
+    0.0, float(os.getenv("TIMEOUT_SWEEP_INTERVAL_SECONDS", "1.0"))
+)
 _DEFAULT_REPORT_PATH = "/app/reports/diff-results.jsonl"
 
 
@@ -350,6 +353,17 @@ def _handle_kafka_message(topic: str, raw_value: bytes) -> None:
         _record_result(result)
 
 
+def _maybe_flush_expired_pending(
+    last_sweep: float, now_monotonic: float | None = None
+) -> float:
+    """Throttle periodic timeout sweeps in the consumer loop by TIMEOUT_SWEEP_INTERVAL_SECONDS."""
+    current = time.monotonic() if now_monotonic is None else now_monotonic
+    if current - last_sweep >= TIMEOUT_SWEEP_INTERVAL_SECONDS:
+        _flush_expired_pending()
+        return current
+    return last_sweep
+
+
 def _consumer_loop() -> None:
     """Background loop consuming both Primary and Candidate Kafka topics."""
     conf = {
@@ -364,10 +378,11 @@ def _consumer_loop() -> None:
     consumer.subscribe(topics)
     logger.info("Subscribed to topics: %s", ", ".join(topics))
 
+    last_sweep = time.monotonic()
     try:
         while not _stop_event.is_set():
             msg = consumer.poll(0.25)
-            _flush_expired_pending()
+            last_sweep = _maybe_flush_expired_pending(last_sweep)
             if msg is None:
                 continue
             err = msg.error()
