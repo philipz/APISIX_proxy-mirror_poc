@@ -225,16 +225,49 @@ async def _apply_fault_injection() -> JSONResponse | None:
     return None
 
 
+def _fetch_persisted_order(order_id: str) -> dict | None:
+    db_path = _db_path()
+    if not Path(db_path).exists():
+        return None
+    with sqlite3.connect(db_path) as conn:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orders'"
+        ).fetchone()
+        if not table_exists:
+            return None
+        row = conn.execute(
+            """
+            SELECT order_id, customer_name, amount, tax, total, status, items_json
+            FROM orders WHERE order_id = ?
+            """,
+            (order_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {
+        "orderId": row[0],
+        "customerName": row[1],
+        "amount": row[2],
+        "tax": row[3],
+        "total": row[4],
+        "status": row[5],
+        "items": json.loads(row[6]),
+        "serverTime": datetime.now(timezone.utc).isoformat(),
+        "traceId": str(uuid.uuid4()),
+    }
+
+
 @app.get("/api/v1/orders/{order_id}")
+@app.get("/legacy/api/orders/{order_id}")
 async def get_order(order_id: str) -> JSONResponse:
-    """Return Candidate order JSON payload."""
+    """Return Candidate order JSON payload (from Shadow DB if persisted, else deterministic default)."""
     _state["read_requests"] += 1
     fault_resp = await _apply_fault_injection()
     if fault_resp is not None:
         return fault_resp
 
     mode = _state["mode"]
-    payload: dict = {
+    payload: dict = _fetch_persisted_order(order_id) or {
         "orderId": order_id,
         "customerName": f"Customer-{order_id}",
         "amount": 1000,
@@ -247,10 +280,10 @@ async def get_order(order_id: str) -> JSONResponse:
     }
 
     if mode == "noise":
-        payload["amount"] = "1000.00"
+        payload["amount"] = f"{payload['amount']}.00"
     elif mode == "mismatch":
-        payload["tax"] = 51
-        payload["total"] = 1051
+        payload["tax"] = int(payload["tax"]) + 1
+        payload["total"] = int(payload["total"]) + 1
         payload.pop("customerName", None)
 
     return JSONResponse(content=payload)
@@ -354,6 +387,7 @@ def _emit_candidate_side_effect(
 
 
 @app.post("/api/v1/orders")
+@app.post("/legacy/api/orders")
 async def create_order(request: Request) -> JSONResponse:
     """Create a new order in Shadow DB with auto-incremented Candidate ID."""
     _track_write_origin(request)
@@ -378,6 +412,7 @@ async def create_order(request: Request) -> JSONResponse:
 
 
 @app.api_route("/api/v1/orders/{order_id}", methods=["POST", "PUT", "DELETE"])
+@app.api_route("/legacy/api/orders/{order_id}", methods=["POST", "PUT", "DELETE"])
 async def write_order(order_id: str, request: Request) -> JSONResponse:
     """Persist replayed writes to Shadow DB and track unexpected non-worker writes."""
     _track_write_origin(request)

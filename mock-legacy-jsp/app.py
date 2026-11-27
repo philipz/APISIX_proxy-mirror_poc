@@ -58,6 +58,8 @@ def _next_order_id(db_path: str) -> str:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT next_val FROM id_seq WHERE name = 'orders'").fetchone()
         next_val = int(row[0]) if row else DEFAULT_START_ID
+        while conn.execute("SELECT 1 FROM orders WHERE order_id = ?", (str(next_val),)).fetchone():
+            next_val += 1
         conn.execute("UPDATE id_seq SET next_val = ? WHERE name = 'orders'", (next_val + 1,))
         conn.commit()
     return str(next_val)
@@ -176,10 +178,42 @@ async def reset_db(request: Request) -> dict:
     return {"status": "reset", "db_path": db_path, "count": len(orders)}
 
 
+def _fetch_persisted_order(order_id: str) -> dict | None:
+    db_path = _db_path()
+    if not Path(db_path).exists():
+        return None
+    with sqlite3.connect(db_path) as conn:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='orders'"
+        ).fetchone()
+        if not table_exists:
+            return None
+        row = conn.execute(
+            """
+            SELECT order_id, customer_name, amount, tax, total, status, items_json
+            FROM orders WHERE order_id = ?
+            """,
+            (order_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {
+        "orderId": row[0],
+        "customerName": row[1],
+        "amount": row[2],
+        "tax": row[3],
+        "total": row[4],
+        "status": row[5],
+        "items": json.loads(row[6]),
+        "serverTime": datetime.now(timezone.utc).isoformat(),
+        "traceId": str(uuid.uuid4()),
+    }
+
+
 @app.get("/legacy/api/orders/{order_id}")
 async def get_order(order_id: str, request: Request) -> JSONResponse:
-    """Return legacy JSON order payload."""
-    payload = _build_order(order_id)
+    """Return legacy JSON order payload (from Primary DB if persisted, else deterministic default)."""
+    payload = _fetch_persisted_order(order_id) or _build_order(order_id)
     req_id = request.headers.get("x-request-id", "")
     return JSONResponse(content=payload, headers={"X-Primary-Req-Id": req_id})
 
