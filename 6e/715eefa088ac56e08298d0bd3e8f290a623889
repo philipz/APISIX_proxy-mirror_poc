@@ -1,0 +1,28 @@
+arch.md
+  h_1b119f25eaf333 111-191
+conf/apisix-stage4-canary.yaml
+  h_1b119f25eaf333 1-182
+mock-legacy-jsp/app.py
+  h_1b119f25eaf333 61-62,181-212,215-216
+mock-springboot/app.py
+  h_1b119f25eaf333 228-259,261,263,270,283,285-286,390,415
+scripts/canary_traffic_split.py
+  h_1b119f25eaf333 1-230
+scripts/reverse_sync_guardrail.py
+  h_1b119f25eaf333 1-180
+scripts/verify_canary_cutover_rollback.py
+  h_1b119f25eaf333 1-290
+tests/test_ticket_06_canary_cutover_rollback.py
+  h_1b119f25eaf333 1-251
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6e715eefa088ac56e08298d0bd3e8f290a623889",
+  "prompts": {},
+  "humans": {
+    "h_1b119f25eaf333": {
+      "author": "philipz <philipzheng@gmail.com>"
+    }
+  }
+}
