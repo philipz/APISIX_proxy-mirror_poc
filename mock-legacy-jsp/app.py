@@ -8,6 +8,7 @@ import sqlite3
 import uuid
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
+import httpx
 
 app = FastAPI(title="Mock Legacy JSP (Primary)")
 
@@ -191,6 +192,44 @@ def _parse_json_dict(body: bytes) -> dict:
         return {}
 
 
+def _post_side_effect(url: str, headers: dict[str, str], json_body: dict) -> None:
+    try:
+        httpx.post(url, headers=headers, json=json_body, timeout=1.5)
+    except Exception:
+        pass
+
+
+def _emit_primary_side_effect(
+    request: Request,
+    method: str,
+    order_id: str,
+    persisted: dict | None = None,
+) -> None:
+    base_url = os.getenv("SIDE_EFFECT_URL", "").rstrip("/")
+    req_id = request.headers.get("x-request-id", "")
+    if not base_url or not req_id:
+        return
+    if method == "DELETE":
+        body = {
+            "effect_type": "mq_publish",
+            "payload": {"event": "ORDER_CANCELLED", "orderId": order_id},
+        }
+    else:
+        data = persisted or {}
+        body = {
+            "effect_type": "payment_charge",
+            "payload": {
+                "orderId": order_id,
+                "customerName": data.get("customerName"),
+                "amount": data.get("amount"),
+                "total": data.get("total"),
+                "status": data.get("status"),
+                "channel": "PAYMENT_GATEWAY",
+            },
+        }
+    _post_side_effect(f"{base_url}/_side-effects/capture/primary", {"X-Request-Id": req_id}, body)
+
+
 @app.post("/legacy/api/orders")
 async def create_order(request: Request) -> JSONResponse:
     """Create a new order with auto-incremented Primary ID."""
@@ -198,6 +237,7 @@ async def create_order(request: Request) -> JSONResponse:
     data = _parse_json_dict(body)
     order_id = _next_order_id(_db_path())
     persisted = _upsert_order(order_id, data, "POST")
+    _emit_primary_side_effect(request, "POST", order_id, persisted)
     return JSONResponse(
         content={
             "ok": True,
@@ -219,6 +259,7 @@ async def write_order(order_id: str, request: Request) -> JSONResponse:
         with sqlite3.connect(db_path) as conn:
             conn.execute("DELETE FROM orders WHERE order_id = ?", (order_id,))
             conn.commit()
+        _emit_primary_side_effect(request, "DELETE", order_id)
         return JSONResponse(
             content={
                 "ok": True,
@@ -231,6 +272,7 @@ async def write_order(order_id: str, request: Request) -> JSONResponse:
 
     data = _parse_json_dict(body)
     persisted = _upsert_order(order_id, data, request.method)
+    _emit_primary_side_effect(request, request.method, order_id, persisted)
     return JSONResponse(
         content={
             "ok": True,

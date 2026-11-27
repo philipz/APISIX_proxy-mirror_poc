@@ -65,6 +65,14 @@ services:
     networks:
       - poc-net
 
+  mock-side-effects:
+    build: ./mock-side-effects
+    container_name: poc-side-effects
+    ports:
+      - "18084:8080"
+    networks:
+      - poc-net
+
   mock-legacy-jsp:
     build: ./mock-legacy-jsp
     container_name: poc-legacy-jsp
@@ -72,8 +80,12 @@ services:
       - "18081:8080"
     environment:
       PRIMARY_DB_PATH: "/data/primary/orders.db"
+      SIDE_EFFECT_URL: "http://mock-side-effects:8080"
     volumes:
       - primary_db_data:/data/primary
+    depends_on:
+      mock-side-effects:
+        condition: service_started
     networks:
       - poc-net
 
@@ -84,8 +96,14 @@ services:
       - "18082:8080"
     environment:
       SHADOW_DB_PATH: "/data/shadow/orders.db"
+      SIDE_EFFECT_ADAPTER: "mock"
+      SIDE_EFFECT_MOCK_URL: "http://mock-side-effects:8080"
+      REAL_EXTERNAL_URL: "http://mock-side-effects:8080/real/external"
     volumes:
       - shadow_db_data:/data/shadow
+    depends_on:
+      mock-side-effects:
+        condition: service_started
     networks:
       - poc-net
 
@@ -98,6 +116,7 @@ services:
       WRITE_PRIMARY_TOPIC: "shadow-diff-write-primary"
       WRITE_CANDIDATE_TOPIC: "shadow-diff-write-candidate"
       CANDIDATE_BASE_URL: "http://mock-springboot:8080"
+      SIDE_EFFECT_MOCK_URL: "http://mock-side-effects:8080"
       PRIMARY_DB_PATH: "/data/primary/orders.db"
       SHADOW_DB_PATH: "/data/shadow/orders.db"
       ID_MAPPING_DB_PATH: "/data/worker/id_mapping.db"
@@ -113,6 +132,8 @@ services:
       mock-legacy-jsp:
         condition: service_started
       mock-springboot:
+        condition: service_started
+      mock-side-effects:
         condition: service_started
     networks:
       - poc-net

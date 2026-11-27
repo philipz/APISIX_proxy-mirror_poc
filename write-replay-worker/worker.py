@@ -23,6 +23,7 @@ WRITE_REQUESTS_TOPIC = os.getenv("WRITE_REQUESTS_TOPIC", "shadow-diff-write-requ
 WRITE_PRIMARY_TOPIC = os.getenv("WRITE_PRIMARY_TOPIC", "shadow-diff-write-primary")
 WRITE_CANDIDATE_TOPIC = os.getenv("WRITE_CANDIDATE_TOPIC", "shadow-diff-write-candidate")
 CANDIDATE_BASE_URL = os.getenv("CANDIDATE_BASE_URL", "http://mock-springboot:8080")
+SIDE_EFFECT_MOCK_URL = os.getenv("SIDE_EFFECT_MOCK_URL", "http://mock-side-effects:8080")
 PRIMARY_DB_PATH = os.getenv("PRIMARY_DB_PATH", "/data/primary/orders.db")
 SHADOW_DB_PATH = os.getenv("SHADOW_DB_PATH", "/data/shadow/orders.db")
 
@@ -189,6 +190,8 @@ class WriteReplayWorker:
         publish_fn: Callable[[str, dict[str, Any]], None] | None = None,
         http_replay_fn: Callable[[str, str, dict[str, str], bytes], tuple[int, str]] | None = None,
         id_mapping_db_path: str | None = None,
+        side_effect_mock_url: str = SIDE_EFFECT_MOCK_URL,
+        side_effect_fetch_fn: Callable[[str], dict[str, Any]] | None = None,
     ) -> None:
         self.primary_db_path = primary_db_path
         self.shadow_db_path = shadow_db_path
@@ -197,6 +200,8 @@ class WriteReplayWorker:
         self.write_candidate_topic = write_candidate_topic
         self._publish_fn = publish_fn
         self._http_replay_fn = http_replay_fn
+        self.side_effect_mock_url = side_effect_mock_url.rstrip("/")
+        self._side_effect_fetch_fn = side_effect_fetch_fn
         self._http_client: httpx.Client | None = None
         self._id_map: dict[str, str] = {}
         self.id_mapping_db_path = (
@@ -250,6 +255,30 @@ class WriteReplayWorker:
             self._http_client = httpx.Client(timeout=10.0)
         resp = self._http_client.request(method, url, headers=headers, content=body)
         return resp.status_code, resp.text
+
+    def _fetch_side_effects(self, req_id: str) -> dict[str, list[dict[str, Any]]]:
+        empty: dict[str, list[dict[str, Any]]] = {"primary": [], "candidate": []}
+        try:
+            if self._side_effect_fetch_fn is not None:
+                data = self._side_effect_fetch_fn(req_id)
+            elif self.side_effect_mock_url:
+                if self._http_client is None:
+                    self._http_client = httpx.Client(timeout=2.0)
+                resp = self._http_client.get(f"{self.side_effect_mock_url}/_side-effects/{req_id}", timeout=2.0)
+                if resp.status_code != 200:
+                    return empty
+                data = resp.json()
+            else:
+                return empty
+            if not isinstance(data, dict):
+                return empty
+            return {
+                "primary": list(data.get("primary") or []),
+                "candidate": list(data.get("candidate") or []),
+            }
+        except Exception as exc:
+            logger.debug("Side-effect fetch skipped/failed req_id=%s: %s", req_id, exc)
+            return empty
 
     def process_record(self, raw_value: bytes) -> bool:
         """Process one Kafka write record: replay to Candidate, query both DBs, publish snapshots."""
@@ -314,6 +343,7 @@ class WriteReplayWorker:
 
         primary_db_row = query_order_row(self.primary_db_path, primary_id) if primary_id else None
         shadow_db_row = query_order_row(self.shadow_db_path, shadow_target_id) if shadow_target_id else None
+        side_effects = self._fetch_side_effects(req_id)
 
         base_headers = {"x-request-id": req_id}
         primary_snapshot: dict[str, Any] = {
@@ -322,6 +352,7 @@ class WriteReplayWorker:
             "request": {"method": method, "uri": uri, "headers": base_headers},
             "response": {"status": resp.get("status"), "body": resp.get("body", "")},
             "db_row": primary_db_row,
+            "side_effects": side_effects["primary"],
         }
         candidate_snapshot: dict[str, Any] = {
             "role": "candidate",
@@ -329,6 +360,7 @@ class WriteReplayWorker:
             "request": {"method": method, "uri": uri, "headers": base_headers},
             "response": {"status": cand_status, "body": cand_body},
             "db_row": shadow_db_row,
+            "side_effects": side_effects["candidate"],
         }
         if id_mapping is not None:
             primary_snapshot["id_mapping"] = id_mapping
