@@ -1,5 +1,9 @@
 # Apache APISIX Shadow Diff PoC
 
+> **展示分支導覽**：本倉庫維護兩條對外展示分支以便對照架構演進——
+> - `main`：**輕量單機 PoC 版**（單 Partition Kafka、單實例 In-Memory `diff-engine`，零額外依賴）。切換指令：`git checkout main`
+> - `feat/high-qps-arch`（目前分支）：**高 QPS 多實例擴展版**（4 Partition Kafka + Redis 7 單鍵 Lua 共享合流視窗 + 雙實例 `diff-engine`）。
+
 本專案實作 [Apache_APISIX_PoC.md](docs/Apache_APISIX_PoC.md) 與 [arch.md](arch.md) 規劃之 Read 流量鏡像、Write 非同步錄製重播三維度比對與 Stage 4 灰階切寫 PoC：
 
 - **APISIX Standalone (`apache/apisix:3.21.0-ubuntu`)**：

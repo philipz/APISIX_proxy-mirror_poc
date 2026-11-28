@@ -24,19 +24,32 @@ flowchart LR
     R2 -->|"同步寫入請求"| JSP
     R3 -->|"非同步唯讀鏡像 (/api/v1/*)"| SB["mock-springboot (Candidate)<br/>Shadow DB"]
 
-    R1 -->|"role: primary"| K1[("Kafka 3.9.2<br/>shadow-diff-primary")]
-    R3 -->|"role: candidate"| K2[("Kafka 3.9.2<br/>shadow-diff-candidate")]
+    R1 -->|"role: primary"| K1[("Kafka 3.9.2<br/>shadow-diff-primary (4 partitions)")]
+    R3 -->|"role: candidate"| K2[("Kafka 3.9.2<br/>shadow-diff-candidate (4 partitions)")]
     R2 -->|"非同步錄製"| K3[("Kafka 3.9.2<br/>shadow-diff-write-requests (1 partition)")]
 
     K3 --> WRW["write-replay-worker<br/>保序重播 + ID Mapping + 雙端 DB/SE 擷取"]
     WRW -->|"隔離重播 (/api/v1/*)"| SB
     JSP -.-> SE["mock-side-effects (18084)"]
     SB -.-> SE
-    WRW -->|"shadow-diff-write-primary /<br/>shadow-diff-write-candidate"| DE
+    WRW -->|"shadow-diff-write-primary /<br/>shadow-diff-write-candidate (4 partitions)"| DE1
+    WRW -->|"Consumer Group 分攤"| DE2
 
-    K1 --> DE["diff-engine (18083)<br/>TTL Join + Normalizer + 3D DeepDiff"]
-    K2 --> DE
-    DE --> Report["reports/diff-results.jsonl<br/>GET /stats, /results & /report"]
+    subgraph DE["多實例 Diff Engine (共用 Consumer Group)"]
+        DE1["diff-engine-1 (18083)<br/>Normalizer + 3D DeepDiff"]
+        DE2["diff-engine-2 (18085)<br/>Normalizer + 3D DeepDiff"]
+    end
+
+    K1 --> DE1
+    K1 --> DE2
+    K2 --> DE1
+    K2 --> DE2
+
+    DE1 <-->|"Single-Key Lua 合流 / 逾時搶佔 / 統計"| REDIS[("Redis 7<br/>Shared Join Window & Stats")]
+    DE2 <-->|"Single-Key Lua 合流 / 逾時搶佔 / 統計"| REDIS
+
+    DE1 --> Report["reports/diff-results-&lt;instance&gt;.jsonl<br/>全叢集一致 GET /stats, /results & /report"]
+    DE2 --> Report
 ```
 
 ### 1.2 單筆唯讀請求時序（Sequence）
@@ -49,8 +62,9 @@ sequenceDiagram
     participant P as Primary (mock-legacy-jsp)
     participant A2 as APISIX /_shadow/*
     participant S as Candidate (mock-springboot)
-    participant K as Kafka 3.9.2
-    participant D as diff-engine
+    participant K as Kafka 3.9.2 (4 Partitions)
+    participant D as diff-engine (多實例)
+    participant R as Redis 7
 
     C->>A1: GET /legacy/api/orders/1001
     Note over A1: 1. request-id 注入 X-Request-Id<br/>2. proxy-rewrite 設 Accept-Encoding: identity
@@ -66,7 +80,8 @@ sequenceDiagram
         S-->>A2: HTTP 200 / 500 / 逾時
         A2--)K: 非同步寫入 shadow-diff-candidate
     end
-    K->>D: 雙主題消費並以 X-Request-Id 合流
+    K->>D: Consumer Group 分攤消費雙主題
+    D->>R: Single-Key Lua 原子以 X-Request-Id 合流並寫入叢集統計
     D->>D: 正規化與語意比對，產出 Diff Verdict
 ```
 
@@ -93,16 +108,17 @@ sequenceDiagram
 
 ## 3. 確保 Legacy JSP 與 Spring Boot 完全比對的機制
 
-1. **全鏈路關聯鍵（`X-Request-Id`）**：
-   - `request-id` 在請求進入閘道時立即產生 UUID 並注入 `X-Request-Id` 標頭，貫穿 **Primary**、**Shadow Request**、**Candidate** 與兩個 Kafka 主題。
-   - `diff-engine`（[diff-engine/app.py](diff-engine/app.py)）於 `JOIN_TTL_SECONDS`（預設 15 秒）滑動視窗內配對同一 `X-Request-Id`，逾時未配對則標記為 `SHADOW_MISSING_OR_TIMEOUT`。
+1. **全鏈路關聯鍵（`X-Request-Id`）與跨實例 Redis 合流視窗**：
+   - `request-id` 在請求進入閘道時立即產生 UUID 並注入 `X-Request-Id` 標頭，貫穿 **Primary**、**Shadow Request**、**Candidate** 與多 Partition Kafka 主題。
+   - 多實例 `diff-engine`（[diff-engine/app.py](diff-engine/app.py) 與 [diff-engine/state_store.py](diff-engine/state_store.py)）共用 Redis 7 維護 `JOIN_TTL_SECONDS`（預設 15 秒）滑動視窗，透過單鍵 Lua Script 與補償清理（見 [ADR-0003](docs/adr/0003-single-key-lua-redis-join-window.md) 與 [redis-join-scaling-spec.md](docs/specs/redis-join-scaling-spec.md)）確保跨實例 Exactly-Once 配對與原子逾時搶佔，逾時未配對則僅產出一筆 `SHADOW_MISSING_OR_TIMEOUT`。
+   - 所有實例將統計計數與最新結果集中寫入 Redis，呼叫任一實例（`18083` / `18085`）的 `/stats`、`/results`、`/report`、`/reset` 皆維持全叢集一致。
 2. **異質路由與格式正規化（Normalizer）**：
    - **JSON vs. JSON（`/legacy/api/orders/*` ↔ `/api/v1/orders/*`）**：直接解析 JSON，遞迴剔除 `serverTime`、`traceId`、`generatedAt` 等非確定性雜訊欄位。
    - **JSP HTML vs. JSON（`/legacy/order/detail.jsp` ↔ `/api/v1/order/detail`）**：主路由照常回傳舊版 JSP HTML 表格；影子路由經 `proxy-rewrite` 改寫路徑至 Spring Boot REST API；`diff-engine` 依 URI 自動套用 BeautifulSoup CSS Selector 抽取 `orderId`、`amount`、`status` 後轉為標準 JSON 再比對。
 3. **分級 Diff Verdict**：
    - `EXACT_MATCH`：HTTP 狀態碼與所有業務欄位完全一致。
    - `NOISE_ONLY_DIFF`：僅在數值型態/格式（如 `1000` vs `"1000.00"`）或動態雜訊存在可接受差異。
-   - `BUSINESS_MISMATCH`：狀態碼不符或核心業務欄位值/結構差異，精確記錄差異路徑並寫入 `reports/diff-results.jsonl`。
+   - `BUSINESS_MISMATCH`：狀態碼不符或核心業務欄位值/結構差異，精確記錄差異路徑並按實例寫入 `reports/diff-results-<instance>.jsonl`。
 4. **Write 非同步重播與三維度一致性比對**：
    - `write-replay-worker`（[write-replay-worker/worker.py](write-replay-worker/worker.py)）依序消費 `shadow-diff-write-requests`，持久化維護 `primary_id ↔ candidate_id` 映射表（`id_mapping.db`）以改寫後續 `PUT`/`DELETE` 路徑與內文主鍵，重播至隔離的 **Candidate** 並擷取 [mock-side-effects](mock-side-effects/app.py) 記錄的外部副作用 Payload，同時查詢 **Primary** DB 與 Shadow DB 資料列，送往 `shadow-diff-write-primary` / `shadow-diff-write-candidate`。
    - `diff-engine` 針對 Write 事件執行三維度比對（`http`、`db`、`side_effects`），自動剔除時間戳雜訊與正規化映射主鍵差異，並透過 `/stats`、`by_traffic_type`、`/results` 與 `/report` 分別輸出 Read 與 Write 指標。
