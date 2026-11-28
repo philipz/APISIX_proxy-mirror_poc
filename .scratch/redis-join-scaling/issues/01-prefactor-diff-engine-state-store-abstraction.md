@@ -4,10 +4,10 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 所有對待配對狀態、計數器、結果清單、異常清單與重置操作的讀寫皆經由統一的狀態儲存介面完成，比對引擎主流程不再直接存取散落的全域狀態容器
-- [ ] 提供預設記憶體狀態儲存後端，並支援透過環境變數選擇儲存後端類型
-- [ ] `GET /stats`（含 `by_traffic_type.read` 與 `write` 的計數與 `pending_count`）、`GET /results`（含 `traffic_type` 與 `verdict` 篩選）、`GET /report` 及 `POST /reset` 回應格式與既有契約 100% 一致
-- [ ] 既有全部單元測試（涵蓋 Read 與 Write 情境）全數通過且無回歸錯誤
-- [ ] 變更於 `feat/high-qps-arch` 分支完成，未更動 `main` 分支
+- [x] 所有對待配對狀態、計數器、結果清單、異常清單與重置操作的讀寫皆經由統一的狀態儲存介面完成，比對引擎主流程不再直接存取散落的全域狀態容器
+- [x] 提供預設記憶體狀態儲存後端，並支援透過環境變數選擇儲存後端類型
+- [x] `GET /stats`（含 `by_traffic_type.read` 與 `write` 的計數與 `pending_count`）、`GET /results`（含 `traffic_type` 與 `verdict` 篩選）、`GET /report` 及 `POST /reset` 回應格式與既有契約 100% 一致
+- [x] 既有全部單元測試（涵蓋 Read 與 Write 情境）全數通過且無回歸錯誤
+- [x] 變更於 `feat/high-qps-arch` 分支完成，未更動 `main` 分支

@@ -78,15 +78,15 @@ Key 設計：
 - diff:mismatches              (List, LTRIM 保留最新 N 筆異常，供 /report 快速查詢)
 ```
 
-- **合流 Lua Script（`upsert_and_pair`）**：
-  - 輸入：`request_id`、`role`（`primary` / `candidate`）、`traffic_type`（`read` / `write`）、序列化後的 `payload`、`now`、`ttl`。
-  - 原子行為：
-    1. 檢查 `diff:pending:{request_id}` 是否已存在對側角色欄位。
-    2. **若對側已存在**：讀取對側 payload，刪除 `diff:pending:{request_id}`，並從 `diff:deadlines` 與 `diff:pending_type:*` 移除該 `request_id`，回傳完整配對供當前實例執行比對。
-    3. **若對側尚未存在**：寫入自身角色欄位、`traffic_type` 與 `first_seen`，設定 Key 過期時間，將 `request_id` 加入 `diff:deadlines`（score = `now + ttl`）與 `diff:pending_type:{traffic_type}`，回傳空值表示等待中。
-- **逾時搶佔 Lua Script（`claim_expired`）**：
-  - 各實例於背景輪詢週期呼叫，每次最多搶佔一批（例如上限 100 筆）。
-  - 原子行為：以 `ZRANGEBYSCORE diff:deadlines -inf {now} LIMIT 0 {batch}` 找出到期 `request_id`，逐筆執行 `ZREM` 搶佔成功後，取出並刪除 `diff:pending:{request_id}` 及 `diff:pending_type:*` 成員，回傳給搶佔成功的單一實例產出 `SHADOW_MISSING_OR_TIMEOUT`。
+- **合流單鍵 Lua Script（`UPSERT_AND_PAIR_LUA`）與補償清理**（詳見 [ADR-0003](../adr/0003-single-key-lua-redis-join-window.md)）：
+  - 輸入：`KEYS[1] = diff:pending:{request_id}`，搭配 `role`（`primary` / `candidate`）、`opposite_role`、`traffic_type`（`read` / `write`）、序列化後的 `payload`、`now`、`expire_seconds`（`ttl + 緩衝秒數`）。
+  - 原子行為與叢集槽位安全流程：
+    1. 在單一 Key `diff:pending:{request_id}` 上原子檢查是否已存在對側角色欄位。
+    2. **若對側已存在**：讀取對側 payload 並立即刪除 `diff:pending:{request_id}`，回傳對側 payload；呼叫端隨即從 `diff:deadlines` 與 `diff:pending_type:*` 移除該 `request_id`，並由當前實例執行比對。
+    3. **若對側尚未存在**：寫入自身角色欄位、`traffic_type` 與 `first_seen`，設定 Key 過期時間並回傳 `nil`；呼叫端隨即將 `request_id` 登錄至 `diff:pending_type:{traffic_type}` 與 `diff:deadlines`（`NX`，score = `now + ttl`），再以 `HEXISTS` 確認該待配對欄位仍存在，若在空窗期間已被對側配對刪除則立即補償清理 `diff:deadlines` 與 `diff:pending_type:*`。
+- **逾時搶佔單鍵 Lua Script（`CLAIM_EXPIRED_LUA` + `POP_PENDING_LUA`）**：
+  - 各實例於背景輪詢週期（受 `TIMEOUT_SWEEP_INTERVAL_SECONDS` 節流）先在單一 Key `diff:deadlines` 執行 `CLAIM_EXPIRED_LUA`：以 `ZRANGEBYSCORE diff:deadlines -inf {now} LIMIT 0 {batch}` 找出到期 `request_id` 並逐筆以 `ZREM` 原子搶佔。
+  - 對搶佔成功的 `request_id`，再於單一 Key `diff:pending:{request_id}` 執行 `POP_PENDING_LUA` 原子讀取並刪除待配對內容，同時清理 `diff:pending_type:*`；若待配對 Key 已被對側配對刪除則略過，否則由搶佔成功的單一實例產出 `SHADOW_MISSING_OR_TIMEOUT`。
 
 ### 4. API 契約與報告輸出相容性
 - `GET /stats`、`GET /results`（含 `limit`、`traffic_type`、`verdict` 查詢參數）、`GET /report`（含 `limit`）與 `POST /reset` 維持既有回應欄位結構完全不變。
